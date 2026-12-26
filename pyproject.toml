@@ -1,0 +1,52 @@
+[project]
+name = "voice-playback"
+version = "0.1.0"
+description = "Windows 即時語音轉文字桌面工具（本機 GPU 辨識 + AI 智慧潤稿）"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ctranslate2>=4.5.0",
+    "faster-whisper>=1.1.0",
+    "httpx>=0.28.0",
+    "keyring>=25.0.0",
+    "numpy>=1.26.0",
+    "nvidia-cublas-cu12>=12.6.0; sys_platform == 'win32'",
+    "nvidia-cuda-runtime-cu12>=12.6.0; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9.0.0; sys_platform == 'win32'",
+    "opencc-python-reimplemented>=0.1.7",
+    "pydantic>=2.9.0",
+    "PySide6-Essentials>=6.8.0",
+    "sherpa-onnx>=1.10.0",
+    "sounddevice>=0.5.0",
+    "tomli-w>=1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+voice-playback = "voice_playback.main:cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_playback"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
