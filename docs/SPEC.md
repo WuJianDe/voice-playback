@@ -1,97 +1,87 @@
 # 即時語音轉文字桌面軟體 — 完整產品與技術規格書
 
-> 本規格書以 **Windows 11 + NVIDIA RTX 5060 Laptop 8GB VRAM** 本機環境為基準，整合 **Handy**（本機隱私、全域快捷鍵、零延遲感自動貼上）與 **Typeless**（AI 語意潤稿、去贅詞、自我修正、情境語氣、個人詞典）的核心能力，並針對**台灣繁體中文與中英夾雜工作流**深度最佳化。
+> 本規格書以 **Windows 11 + NVIDIA RTX 5060 Laptop 8GB VRAM** 本機環境為基準，整合 **Handy**（本機隱私、全域快捷鍵、零延遲自動貼上）與 **Typeless**（AI 語意潤稿、去贅詞、自我修正、情境感知、個人詞典與語音改寫）的核心能力，並針對**台灣繁體中文與中英夾雜工作流**深度最佳化。
 
 ---
 
 ## 1. 產品定位與設計目標
 
-### 1.1 專案基本資訊
-- **工作目錄**：`d:\vibe-code\voice-playback`
-- **套件命名**：`voice_playback`
-- **核心價值**：在 Windows 任何可輸入文字的軟體中，透過單一全域快捷鍵開口說話，於 1～2 秒內完成**本機高準確率繁中辨識**與**本機／雲端 AI 智慧潤稿**，自動貼上至游標所在處，不打斷現有工作流程。
+### 1.1 核心價值
+在 Windows 任何可輸入文字的軟體中，透過單一全域快捷鍵開口說話，於 **0.3～0.5 秒**內完成**本機高準確率繁中辨識**與**本機純 GPU AI 智慧潤稿**，自動貼上至游標所在處，不打斷現有工作流程。
 
 ### 1.2 實測基準環境
-- **作業系統**：Windows 11（開啟 Smart App Control）
-- **GPU**：NVIDIA GeForce RTX 5060 Laptop GPU（Blackwell 架構 `sm_120`，8,151 MiB VRAM，驅動 `610.74` 支援 CUDA 12.8+）
-- **Python 工具鏈**：`uv 0.13.13`
-- **本機 LLM 推論伺服器**：`D:\Local-LLM\Qwen4\llama.cpp\llama-server.exe`（預設 `http://127.0.0.1:8080/v1`）
+- **作業系統**：Windows 11（支援開啟 Smart App Control）
+- **GPU**：NVIDIA GeForce RTX 5060 Laptop GPU（Blackwell 架構 `sm_120`，8 GB VRAM，CUDA 12.8+）
+- **Python 工具鏈**：Python 3.12 + `uv`
 
 ### 1.3 設計原則
-1. **MVP 優先、分階段交付**：先完成穩定的「快捷鍵錄音 → 本機辨識 → 可選 LLM 潤稿 → 自動貼上」閉環，再迭代進階情境與即時預覽。
-2. **隱私預設本機**：語音辨識（STT）預設 100% 在本機 GPU 運行，音訊不離開電腦；LLM 潤稿預設對接本機 `llama-server`（Qwen4），亦可切換關閉或雲端 API。
-3. **不搶焦點、不破壞剪貼簿**：懸浮狀態窗絕不搶奪目前視窗焦點；透過剪貼簿貼上後自動還原使用者原本的剪貼簿內容。
-4. **避開 Windows 環境地雷**：以 `uv` 管理 Python 執行環境，避免自行編譯未數位簽署的 `.exe` 遭到 Smart App Control 攔截。
+1. **隱私預設 100% 本機**：音訊僅留存於記憶體，語音辨識（STT）與 AI 潤稿（LLM）預設完全離線運行，亦保留切換雲端 API 的彈性。
+2. **單一入口一鍵啟用**：透過 `VoicePlayback.vbs` 搭配桌面捷徑無黑窗啟動，支援 `QLocalServer` 單一實例喚醒。
+3. **不搶焦點、不破壞剪貼簿**：懸浮狀態窗採用 `WS_EX_NOACTIVATE` 絕不搶焦點；文字貼上後於背景非同步還原原剪貼簿內容。
+4. **相容 Smart App Control**：以已簽署的 `uv` 與 `wscript.exe` 驅動，不編譯未簽署獨立 `.exe`。
 
 ---
 
-## 2. 使用者體驗與核心互動流程
-
-### 2.1 運作狀態機
+## 2. 使用者體驗與狀態機
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
-    Idle --> Recording : 按下全域快捷鍵
-    Recording --> Idle : 按下 Esc 取消或錄音過短
-    Recording --> Transcribing : 放開按鍵或再次切換
-    Transcribing --> Idle : 無有效語音或辨識為空
-    Transcribing --> Refining : 已啟用 LLM 潤稿
-    Transcribing --> Injecting : 未啟用 LLM 潤稿
-    Refining --> Injecting : 潤稿完成或超時降級為原文
-    Injecting --> Idle : 自動貼上並還原剪貼簿
-    Transcribing --> Error : 推論失敗
-    Injecting --> Error : 權限受限或無法貼上
-    Error --> Idle : 顯示提示並寫入歷史紀錄
+    Idle --> Recording : 觸發語音輸入或 Speak-to-Edit 快捷鍵
+    Recording --> Idle : 按下 Esc 取消、過短或麥克風無訊號
+    Recording --> Transcribing : 結束錄音（Toggle 再按或 Push-to-Talk 放開）
+    Transcribing --> Idle : 無有效語音或幻覺過濾後為空
+    Transcribing --> Refining : 已啟用 AI 潤稿或 Speak-to-Edit 模式
+    Transcribing --> Injecting : 純轉錄模式
+    Refining --> Injecting : 潤稿完成或超時／異常安全降級回原文
+    Injecting --> Idle : Win32 SendInput 自動貼上並背景還原剪貼簿
+    Transcribing --> Error : 推論例外
+    Injecting --> Error : UIPI 管理員權限受限（保留文字於剪貼簿）
+    Error --> Idle : 顯示明確提示並寫入歷史紀錄與日誌
 ```
 
-### 2.2 快捷鍵與觸發模式
-| 模式 | 操作方式 | 適用場景 |
-| :--- | :--- | :--- |
-| **Push-to-Talk（按住說話，預設）** | 按住快捷鍵（預設 `Right Alt` 或自訂組合鍵）說話，放開即結束 | 短句回覆、聊天、快速輸入提示詞 |
-| **Toggle（切換開關）** | 按一下開始錄音，再按一下結束 | 長段口述、寫文章或筆記 |
-| **混合智慧模式（選用）** | 長按超過 350ms 視為 Push-to-Talk；短按放開視為 Toggle | 單一快捷鍵兼顧兩種習慣 |
-| **取消錄音** | 錄音期間按下 `Esc` | 講錯想重來，立即中止不送辨識 |
-| **語音指令改寫（Phase 3）** | 選取文字後按第二組快捷鍵（如 `Ctrl+Shift+Space`）口述指令 | 「翻成自然英文」「改正式一點」「整理成三點」 |
-
-### 2.3 視覺回饋（Floating Overlay HUD & System Tray）
-- **懸浮膠囊視窗（Overlay HUD）**：置頂、透明背景、無邊框、不可取得焦點（`Qt.WindowDoesNotAcceptFocus` + Win32 `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW`），於主螢幕底部中央顯示錄音波形、辨識／潤稿狀態、完成預覽與錯誤提示。
-- **系統匣（System Tray）**：常駐圖示依狀態變色（灰待機、紅錄音、藍處理、黃暫停）；右鍵選單支援開設定、切潤稿模式、手動釋放 VRAM、暫停監聽、結束程式。
+### 2.1 快捷鍵與視覺回饋
+- **三種觸發模式**：`toggle`（預設，按一下開始、再按一下結束）、`push_to_talk`（按住說、放開結束）、`hybrid`（短按切換、長按按住說）；錄音中按 `Esc` 立即取消。
+- **第二組快捷鍵（Speak-to-Edit）**：預設 `ctrl+shift+space`，自動擷取目前反白選取的文字並依口述指令改寫覆蓋。
+- **無焦點懸浮膠囊（Overlay HUD）**：自動定位於滑鼠所在螢幕底部中央，顯示 30 FPS 音量波形、秒數、模式標籤與即時分段字幕預覽，完成後短暫顯示輸出預覽與毫秒耗時。
+- **系統匣與七頁式主視窗**：含頂部快速控制列與「一般與快捷鍵」「語音模型（STT）」「AI 潤稿」「App 情境規則」「個人詞典」「歷史紀錄」「使用統計」七個分頁。
 
 ---
 
-## 3. 功能規格詳述
+## 3. 核心技術模組規格
 
-### 3.1 音訊擷取與前處理（Audio & VAD）
-- 16,000 Hz、單聲道（Mono）、32-bit float PCM（`sounddevice` + `numpy`）。
-- 內建 Silero VAD（ONNX via `faster-whisper.vad`，CPU 執行）裁切頭尾靜音並忽略 `< 0.3s` 誤觸。
-- 記憶體生成輕量開始／結束／取消提示音，透過 `winsound` 非同步播放，免外部音檔且不搶麥克風串流。
+### 3.1 音訊擷取、預熱與熱插拔（`audio/`）
+- **取樣格式**：16,000 Hz、Mono、float32 PCM（`sounddevice` + `numpy`）。
+- **零等待預熱環形緩衝**：常駐開啟麥克風串流並保存 180 ms 前置音訊，按鍵 `<1 ms` 立即開錄不吃首字。
+- **斷線與熱插拔防呆**：偵測到 `0 callbacks`（麥克風休眠或拔除）時改用 `stream.abort()` 避免阻塞 10 秒，自動重整 PortAudio 後端並跳出明確警告；設定頁提供 0.6 秒「測試麥克風」功能。
+- **Silero VAD**：直接複用 `faster-whisper` 內建 Silero VAD ONNX（CPU 執行、零 VRAM），裁切頭尾靜音並略過誤觸。
 
-### 3.2 語音辨識引擎（STT Abstraction Layer）
-| 引擎代號 | 模型／服務 | 定位與速度 |
-| :--- | :--- | :--- |
-| `faster_whisper` (`turbo`) | `faster-whisper` `turbo` (`large-v3-turbo`, `int8_float16`, `beam_size=1`) | **預設極速高準**，4 層 decoder，10 秒語音約 0.15～0.3 秒 |
-| `faster_whisper` (`breeze`) | `phate334/Breeze-ASR-25-int8-CT2` (`int8_float16`, `beam_size=1`) | 台灣口音＋中英技術混講專攻，約 0.35～0.55 秒 |
-| `faster_whisper` (`medium`/`large-v3`) | 本機已快取 `Systran/faster-whisper-medium` / `large-v3` | 零額外下載即可執行，供離線備用與測速對照 |
-| `openai_compatible` | OpenAI / Groq Whisper API | 雲端備援模式 |
+### 3.2 語音辨識引擎抽象層（`stt/`）
+| 引擎 | 模型 | 裝置／VRAM | 5 秒音訊實測耗時 | 定位 |
+| :--- | :--- | :--- | :--- | :--- |
+| `sensevoice`（預設） | `SenseVoiceSmall INT8` (`sherpa-onnx`) | CPU (ONNX)／**0 VRAM** | **110 ms** | 極速、零顯存、搭純 GPU 4B 最順 |
+| `faster_whisper` | `turbo` (`large-v3-turbo`, `float16`, `beam=1`) | RTX 5060／~1.6 GB | **235 ms** | 高準度中英混講首選 |
+| `faster_whisper` | `breeze-asr-25`（CT2 `int8_float16`） | RTX 5060／~2.0 GB | ~350～550 ms（預估） | 聯發科台灣口音＋中英技術詞專攻 |
+| `faster_whisper` | `medium` / `large-v3` / `small` | GPU / CPU | 256～259 ms（`medium`/`large-v3` 實測） | 多模型自由切換 |
+| `openai_compatible` | OpenAI / Groq Whisper API | 雲端／0 VRAM | 視網路 | 省電備援 |
 
-- 搭配個人詞典 `initial_prompt`、OpenCC（`s2tw` / `s2twp`）繁體校正、Whisper 靜音幻覺句過濾。
+- 內建 Windows CUDA 12.9／cuDNN 9 DLL 目錄自動註冊（`cuda_dll.py`）、OpenCC 繁體校正（`s2tw`／`s2twp`）與靜音幻覺句過濾。
 
-### 3.3 AI 智慧潤稿引擎（LLM Post-Processing）
-- **Local LLM（預設，完全離線）**：預設對接 `http://127.0.0.1:8080/v1`（本機 `D:\Local-LLM\Qwen4\llama.cpp\llama-server.exe`，亦可改接 Ollama / LM Studio 或輕量 4B 模型），請求自動帶入 `chat_template_kwargs: {"enable_thinking": false}` 強制關閉思考模式壓低延遲。
-- **Off（純轉錄 / Handy 模式）**：跳過 LLM，僅跑 OpenCC 與個人詞典替換。
-- **Cloud LLM（省 VRAM 備援）**：任何 OpenAI-Compatible 端點（Gemini / OpenAI / Groq）。
-- 支援三級潤稿強度（`light` / `standard` / `structured`）、XML 標籤隔離防 Prompt Injection、超時與長度暴增自動降級回 STT 原文。
+### 3.3 AI 潤稿與純 GPU 4B 伺服器管理（`llm/`）
+- **背景無黑窗自動啟停（`local_server.py`）**：獨立埠號 `18181`（不干擾使用者其他 `llama-server`），全層放進 RTX 5060 VRAM（`--n-gpu-layers 99 --flash-attn on`，不開 `--cpu-moe`），啟動後自動做 1-token KV 快取預熱，關閉軟體自動結束子進程釋放顯存。
+- **預設模型**：`Qwen3-4B-Instruct-2507 (Q4_K_M)`（~2.8 GB VRAM，RTX 5060 實測 Prompt Eval 1,548 tok/s、生成 83 tok/s、熱機潤稿 164～351 ms、Speak-to-Edit 163 ms）。
+- **防幻覺與降級護欄**：帶台灣實戰範例的 Few-Shot System Prompt、`<transcript>`／`<selected_text>` XML 標籤隔離、`enable_thinking: false`、`cache_prompt: true`、輸出長度暴增檢查與 0.6s 本機快速連線超時降級。
 
-### 3.4 個人詞典、文字注入與歷史紀錄
-- **個人詞典**：名詞強化清單（注入 STT & LLM Prompt）＋ 強制替換表（支援正則與大小寫不敏感）。
-- **Win32 文字注入**：剪貼簿文字備份 → 寫入輸出文字 → `SendInput` 送出 `Ctrl+V`（終端機名單自動改送 `Ctrl+Shift+V`）→ 延遲 220ms 還原原剪貼簿；遇系統管理員視窗（UIPI）自動偵測並保留於剪貼簿提示使用者。
-- **SQLite 紀錄與隱私**：儲存時間、耗時拆解、目標 App、原文與潤稿文；支援搜尋、一鍵複製、保留天數清理與零留存模式（`history_retention_days = 0`）。音訊全程只存於記憶體。
+### 3.4 App 情境感知、個人詞典與文字注入（`core/`, `platform/win32/`, `storage/`）
+- **App 情境規則**：依焦點視窗標題與進程名稱比對（標題優先，可區分瀏覽器分頁如 Gmail／Notion），自動套用對應潤稿強度、提示詞與貼上按鍵；內建「程式開發與終端機」「即時通訊聊天」「正式書信與文件」三組台灣預設。
+- **個人詞典**：同時注入 STT `initial_prompt`、LLM 詞典參考與最終確定性替換（支援中英文邊界保護與正則，提供 JSON 匯入匯出）。
+- **Win32 文字注入**：支援剪貼簿貼上（終端機自動 `Ctrl+Shift+V`）與 Unicode 逐字輸入；貼上後背景非同步還原原剪貼簿文字（0 ms 阻塞）；遇系統管理員權限視窗（UIPI）自動保留文字於剪貼簿並提醒使用者。
+- **SQLite 持久化與統計**：儲存轉錄歷史、詞典、情境規則與使用統計（累計字數、平均 STT／LLM 耗時、預估節省打字時間、常用軟體排行），支援零留存隱私模式（`history_retention_days = 0`）。
 
 ---
 
-## 4. 階段路線圖與驗收標準
+## 4. 測試與驗證清單
 
-- **Phase 1（MVP）**：全域快捷鍵（Push-to-Talk / Toggle / Hybrid / Esc 取消）＋ 錄音與 Silero VAD ＋ `faster-whisper` GPU 推論與測速工具 ＋ Qwen4 / OpenAI-Compatible 潤稿與降級防護 ＋ 個人詞典 ＋ Win32 自動貼上與剪貼簿還原 ＋ PySide6 系統匣、無焦點懸浮膠囊、設定與歷史紀錄視窗 ＋ 自動化單元測試。
-- **Phase 2**：App 情境感知多 Profile、懸浮窗即時分段字幕預覽、模型下載管理 UI、SenseVoiceSmall ONNX 引擎。
-- **Phase 3**：Speak-to-Edit 選取文字語音改寫、無黑窗開機自啟動、節省時間統計儀表板。
+- 自動化單元測試（`pytest`，共 50 項）：涵蓋設定驗證、SQLite CRUD 與零留存、詞典替換、幻覺過濾、OpenCC、Silero VAD、雙快捷鍵與 `A`–`Z` 虛擬鍵碼、LLM 護欄與 Speak-to-Edit、App 情境比對、開機自啟動、預熱環形緩衝與死串流 `abort()` 保護。
+- 靜態檢查：`ruff check src tests` 零錯誤。
+- CLI 實機基準測試：`--check-gpu`、`--check-llm`、`--benchmark`、`--benchmark-ab`（交錯 A/B 實測）。
