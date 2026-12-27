@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import struct
 import time
 import wave
 
@@ -24,16 +23,24 @@ def _pcm_float32_to_wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> by
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(struct.pack(f"<{len(pcm_int16)}h", *pcm_int16.tolist()))
+        wf.writeframes(pcm_int16.astype("<i2", copy=False).tobytes())
     return buf.getvalue()
 
 
 class OpenAICompatibleSTTEngine:
     """透過 OpenAI-Compatible `/audio/transcriptions` 執行雲端辨識。"""
 
-    def __init__(self, config: STTConfig) -> None:
+    def __init__(self, config: STTConfig, client: httpx.Client | None = None) -> None:
         self._config = config
-        self._client = httpx.Client(timeout=20.0)
+        self._owns_client = client is None
+        self._client = client or httpx.Client(timeout=20.0)
+        self._api_key: str | None = None
+
+    def snapshot(self) -> OpenAICompatibleSTTEngine:
+        """整次錄音共用同一組端點、模型和認證。"""
+        engine = OpenAICompatibleSTTEngine(self._config.model_copy(deep=True), self._client)
+        engine._api_key = get_stt_api_key() or ""
+        return engine
 
     @property
     def is_loaded(self) -> bool:
@@ -49,7 +56,8 @@ class OpenAICompatibleSTTEngine:
         return None
 
     def close(self) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
 
     def transcribe(
         self,
@@ -61,7 +69,7 @@ class OpenAICompatibleSTTEngine:
     ) -> STTResult:
         wav_bytes = _pcm_float32_to_wav_bytes(audio, sample_rate)
         url = f"{self._config.api_base_url.rstrip('/')}/audio/transcriptions"
-        api_key = get_stt_api_key()
+        api_key = get_stt_api_key() if self._api_key is None else self._api_key
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         data: dict[str, str] = {"model": self._config.api_model}

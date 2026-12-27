@@ -10,7 +10,11 @@ from ctypes import wintypes
 from dataclasses import dataclass
 
 from voice_playback.config import InjectionConfig
-from voice_playback.platform.win32.window import ForegroundWindowInfo, is_current_process_elevated
+from voice_playback.platform.win32.window import (
+    ForegroundWindowInfo,
+    get_foreground_window_info,
+    is_current_process_elevated,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -209,8 +213,21 @@ def _send_copy_shortcut() -> bool:
     return _send_inputs(seq) == len(seq)
 
 
-def _send_paste_shortcut(*, use_shift: bool = False) -> bool:
-    _wait_modifiers_released()
+def _target_is_active(target: ForegroundWindowInfo) -> bool:
+    active = get_foreground_window_info()
+    return (
+        target.hwnd != 0
+        and target.pid != 0
+        and active.hwnd == target.hwnd
+        and active.pid == target.pid
+    )
+
+
+def _focus_lost() -> InjectionResult:
+    return InjectionResult(success=False, message="前景視窗已變更或無法確認，未自動貼上")
+
+
+def _send_paste_shortcut(target: ForegroundWindowInfo, *, use_shift: bool = False) -> bool | None:
     seq: list[_INPUT] = [_vk_input(VK_CONTROL)]
     if use_shift:
         seq.append(_vk_input(VK_SHIFT))
@@ -219,10 +236,12 @@ def _send_paste_shortcut(*, use_shift: bool = False) -> bool:
     if use_shift:
         seq.append(_vk_input(VK_SHIFT, key_up=True))
     seq.append(_vk_input(VK_CONTROL, key_up=True))
+    if not _target_is_active(target):
+        return None
     return _send_inputs(seq) == len(seq)
 
 
-def _send_unicode_text(text: str) -> bool:
+def _send_unicode_text(text: str, target: ForegroundWindowInfo) -> bool | None:
     _wait_modifiers_released()
     utf16 = text.encode("utf-16-le")
     code_units = [int.from_bytes(utf16[i : i + 2], "little") for i in range(0, len(utf16), 2)]
@@ -238,6 +257,8 @@ def _send_unicode_text(text: str) -> bool:
         up.union.ki.wScan = unit
         up.union.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
         inputs.extend((down, up))
+    if not _target_is_active(target):
+        return None
     return _send_inputs(inputs) == len(inputs)
 
 
@@ -316,9 +337,12 @@ class TextInjector:
             return InjectionResult(success=True)
 
         with self._lock:
+            if not _target_is_active(target):
+                return _focus_lost()
             # 檢查 Windows UIPI：一般權限無法送鍵給系統管理員權限視窗
             if target.is_elevated and not self._self_elevated:
-                set_clipboard_text(text)
+                if not set_clipboard_text(text):
+                    return InjectionResult(success=False, message="無法存取剪貼簿")
                 return InjectionResult(
                     success=False,
                     copied_only=True,
@@ -329,16 +353,22 @@ class TextInjector:
                 paste_override == "auto" and self._config.method == "unicode_typing"
             )
             if use_unicode:
-                ok = _send_unicode_text(text)
+                ok = _send_unicode_text(text, target)
+                if ok is None:
+                    return _focus_lost()
                 if ok:
                     return InjectionResult(success=True)
-                set_clipboard_text(text)
+                if not set_clipboard_text(text):
+                    return InjectionResult(success=False, message="無法存取剪貼簿")
                 return InjectionResult(
                     success=False,
                     copied_only=True,
                     message="直接輸入失敗，文字已複製到剪貼簿",
                 )
 
+            _wait_modifiers_released()
+            if not _target_is_active(target):
+                return _focus_lost()
             # 取消前一次尚未執行的背景還原，避免與本次貼上競爭
             self._restore_gen += 1
             if self._restore_timer is not None:
@@ -354,7 +384,7 @@ class TextInjector:
                 return InjectionResult(
                     success=False,
                     copied_only=False,
-                    message="無法存取剪貼簿，請從歷史紀錄複製文字",
+                    message="無法存取剪貼簿",
                 )
 
             if paste_override == "ctrl+shift+v":
@@ -363,9 +393,13 @@ class TextInjector:
                 use_shift = False
             else:
                 use_shift = self._is_terminal(target)
-            ok = _send_paste_shortcut(use_shift=use_shift)
+            ok = _send_paste_shortcut(target, use_shift=use_shift)
+            if ok is None:
+                if prev_text is not None and not has_non_text and get_clipboard_text()[0] == text:
+                    set_clipboard_text(prev_text)
+                return _focus_lost()
 
-            if self._config.restore_clipboard and prev_text is not None and not has_non_text:
+            if ok and self._config.restore_clipboard and prev_text is not None and not has_non_text:
                 self._schedule_clipboard_restore(prev_text)
 
             if not ok:

@@ -92,7 +92,7 @@ class AudioRecorder:
         *,
         sample_rate: int = 16000,
         device_id: str = "default",
-        max_seconds: int = 180,
+        max_seconds: int = 600,
         prewarm_stream: bool = True,
         pre_roll_ms: int = 180,
         on_level: Callable[[float], None] | None = None,
@@ -242,21 +242,23 @@ class AudioRecorder:
         if should_stop and self._on_max_duration is not None:
             threading.Thread(target=self._on_max_duration, daemon=True).start()
 
-    def get_audio_snapshot(self, max_tail_seconds: float = 12.0) -> tuple[np.ndarray, int]:
-        """在不中斷錄音的情況下取得目前累積音訊快照（供懸浮窗即時字幕預覽使用）。"""
+    def get_audio_snapshot(self, max_tail_seconds: float = 6.0) -> tuple[np.ndarray, int]:
+        """以 O(1) 方式只複製最後數秒音訊片段，避免長錄音每秒拼接整段緩衝造成卡頓。"""
         with self._lock:
             if not self._recording or not self._chunks:
                 return np.zeros(0, dtype=np.float32), 0
-            chunks_copy = list(self._chunks)
+            total_chunks = len(self._chunks)
+            max_tail_chunks = max(1, int(max_tail_seconds * 1000.0 / self._chunk_ms) + 2)
+            tail_copy = list(self._chunks[-max_tail_chunks:])
 
-        audio = np.concatenate(chunks_copy).astype(np.float32, copy=False)
-        total_ms = int(len(audio) / self.sample_rate * 1000)
+        total_ms = total_chunks * self._chunk_ms
+        audio = np.concatenate(tail_copy).astype(np.float32, copy=False)
         max_samples = int(max_tail_seconds * self.sample_rate)
         if len(audio) > max_samples:
             audio = audio[-max_samples:]
         return audio, total_ms
 
-    def stop(self) -> tuple[np.ndarray, int]:
+    def stop(self, *, discard: bool = False) -> tuple[np.ndarray, int]:
         """停止錄音並回傳音訊與時長；若串流無資料則改用 abort 避免卡死。"""
         stream_to_close: sd.InputStream | None = None
         had_callbacks = False
@@ -285,7 +287,7 @@ class AudioRecorder:
             if not had_callbacks:
                 refresh_audio_backend()
 
-        if not chunks:
+        if discard or not chunks:
             return np.zeros(0, dtype=np.float32), 0
 
         audio = np.concatenate(chunks).astype(np.float32, copy=False)
@@ -300,7 +302,7 @@ class AudioRecorder:
 
     def cancel(self) -> None:
         """中止錄音並丟棄所有已擷取音訊。"""
-        self.stop()
+        self.stop(discard=True)
 
     def close(self) -> None:
         """徹底關閉常駐麥克風串流（用於結束程式或切換裝置）。"""

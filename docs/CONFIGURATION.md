@@ -17,7 +17,7 @@
 
 ### 純轉錄
 
-執行 `uv run voice-playback --download sensevoice`。在「語音模型（STT）」選 SenseVoiceSmall，在「AI 潤稿（4B / Qwen4）」關閉一般潤稿。若不需要改寫，清空「一般與快捷鍵」的改寫鍵。按「儲存設定並立即套用」後，用記事本測試。
+執行 `uv run voice-playback --download sensevoice`。在「語音模型（STT）」選 SenseVoiceSmall，在「AI 潤稿（4B / Qwen4）」關閉一般潤稿。若不需要改寫，清空「一般與快捷鍵」的改寫鍵。按「儲存設定」後，用記事本測試。
 
 以下是對應的 TOML 片段。各範例用來替換同名欄位，已有相同區段時不要重複貼上區段標頭。
 
@@ -83,7 +83,7 @@ local_server_port = 18181
 - **雲端 STT**。在「語音模型（STT）」選「雲端 OpenAI-Compatible Audio API」，填入服務根網址、音訊模型和對應金鑰。程式會自行接上 `/audio/transcriptions`，並在結束錄音後傳送音訊。
 - **雲端 LLM**。在「AI 潤稿」選「雲端 OpenAI-Compatible API」，填入服務根網址、聊天模型和對應金鑰。程式會接上 `/models` 檢查連線，用 `/chat/completions` 潤稿或改寫。確認提供者支援這些路徑與請求格式。部分服務即使支援聊天，也可能不提供模型清單。
 
-若先前選了純轉錄，要使用一般潤稿時，請重新勾選「啟用 AI 語意校對與潤稿」。若要改寫，請確認「一般與快捷鍵」的改寫鍵有值。按「儲存設定並立即套用」後，再用無敏感資訊的短句測試。
+若先前選了純轉錄，要使用一般潤稿時，請重新勾選「啟用 AI 語意校對與潤稿」。若要改寫，請確認「一般與快捷鍵」的改寫鍵有值。按「儲存設定」後，再用無敏感資訊的短句測試。
 
 下例示範兩個 API 的欄位位置。把範例網址和模型名稱換成服務實際提供的值。若只要雲端潤稿，保留原有的本機 `[stt]` 設定。
 
@@ -103,7 +103,7 @@ auto_start_local_server = false
 
 ## 設定檔與環境變數
 
-日常調整用設定視窗即可。「儲存設定並立即套用」會一起儲存各分頁的設定。「設為使用模型」和「測試 LLM 連線」也會先儲存。若要手改，先從系統匣結束程式，用 `uv run voice-playback --config-path` 查詢路徑，將檔案存成 UTF-8（無 BOM）再重啟。第一次載入時若無檔案，程式會嘗試建立預設檔。缺少的欄位會套用預設值，儲存時會重寫整份 TOML，註解不會保留。
+日常調整用設定視窗即可。「儲存設定」會一起儲存各分頁的設定。錄音及處理期間更改辨識或潤稿設定，會在本次作業結束後套用。此時請等回到待機再測試連線。「設為使用模型」和「測試 LLM 連線」也會先儲存。若要手改，先從系統匣結束程式，用 `uv run voice-playback --config-path` 查詢路徑，將檔案存成 UTF-8（無 BOM）再重啟。第一次載入時若無檔案，程式會嘗試建立預設檔。缺少的欄位會套用預設值，儲存時會重寫整份 TOML，註解不會保留。
 
 [.env.example](../.env.example) 是變數清單，程式不會自行讀取 `.env`。若用 PowerShell 臨時指定位置，請在同一個視窗啟動程式。桌面捷徑和登入啟動不會繼承這個視窗的臨時設定。
 
@@ -124,7 +124,7 @@ SenseVoice 使用模型根目錄下的 `sensevoice-small-int8`，GGUF 下載到 
 
 ## 欄位參考
 
-以下依 [config.py](../src/voice_playback/config.py) 整理。標示「檔案」的項目沒有獨立的介面欄位。錄音上限與預覽間隔同時列出 0.1.0 和開發中版本，已有設定檔會沿用原值。
+以下依 [config.py](../src/voice_playback/config.py) 整理。標示「檔案」的項目沒有獨立的介面欄位。已有設定檔會沿用原值。例如舊版的錄音上限若為 180 秒，更新後仍為 180 秒。
 
 ### `[general]` 與 `[hotkey]`
 
@@ -139,7 +139,7 @@ SenseVoice 使用模型根目錄下的 `sensevoice-small-int8`，GGUF 下載到 
 | `hotkey.trigger_mode` | `"toggle"` | `toggle` 按兩次、`push_to_talk` 放開結束、`hybrid` 短按切換或長按說話。 |
 | `hotkey.dictation_key` | `"right_alt"` | 一般口述。 |
 | `hotkey.edit_command_key` | `"ctrl+shift+space"` | 選取文字後改寫。空字串停用。 |
-| `hotkey.cancel_key` | `"escape"` | 在錄音中取消。 |
+| `hotkey.cancel_key` | `"escape"` | 可在錄音、載入、辨識、潤稿及改寫時取消。已開始貼上時無法取消。 |
 | `hotkey.hybrid_hold_ms` | `350` | 檔案。混合模式的長按門檻，100～1,500 毫秒。 |
 
 可用「錄製按鍵」或用 `+` 串接鍵名，例如 `ctrl+shift+f9`。支援左右修飾鍵、英文字母、數字和 F1～F12 等，完整清單見 [KEY_NAME_TO_VKS](../src/voice_playback/platform/win32/hotkey.py)。請避開日常打字會用到的單鍵。
@@ -153,9 +153,9 @@ SenseVoice 使用模型根目錄下的 `sensevoice-small-int8`，GGUF 下載到 
 | `vad_enabled` | `true` | 以 Silero VAD 偵測語音、略過靜音。 |
 | `vad_threshold` | `0.5` | 檔案。偵測門檻 0.05～0.95。 |
 | `min_speech_ms` | `250` | 檔案。50～3,000 毫秒。即使關閉 VAD，過短錄音仍會略過。 |
-| `max_record_seconds` | `180`，開發中 `600` | 檔案。0.1.0 可設 5～600 秒，開發中可設 5～1,800 秒。到時自動結束錄音。 |
+| `max_record_seconds` | `600` | 「一般與快捷鍵」的「單次錄音上限」可設 5～1,800 秒。到時自動停止並辨識。 |
 | `streaming_preview` | `true` | 已載入的本機模型可預覽字幕。 |
-| `preview_interval_ms` | `1100`，開發中 `1600` | 檔案。0.1.0 可設 500～4,000 毫秒，開發中可設 500～5,000 毫秒。 |
+| `preview_interval_ms` | `1600` | 檔案。可設 500～5,000 毫秒。每次只取最後 5 秒，若上次預覽尚未完成就跳過。 |
 | `prewarm_stream` | `true` | 待機時保持麥克風串流。 |
 | `pre_roll_ms` | `180` | 檔案。0～500 毫秒，設 0 不帶入開錄前音訊。 |
 
@@ -187,7 +187,7 @@ SenseVoice 使用模型根目錄下的 `sensevoice-small-int8`，GGUF 下載到 
 | `disable_thinking` | `true` | 本機模式下請求關閉思考模式，實際支援取決於服務。 |
 | `strength` | `"standard"` | `light` 輕度清理、`standard` 標準潤稿、`structured` 結構排版。 |
 | `temperature` | `0.1` | 檔案。0～1，改寫另有取樣設定。 |
-| `timeout_seconds` | `8.0` | 1～60 秒。一般潤稿有獨立的連線逾時，改寫的請求逾時至少 12 秒。開發中版本另依長度調整潤稿逾時。 |
+| `timeout_seconds` | `8.0` | 1～60 秒。一般潤稿依字數延長單段逾時，共用 60 秒[時間預算](SPEC.md#長錄音處理)。改寫的請求逾時至少 12 秒。 |
 | `max_length_ratio` | `2.5` | 檔案。一般潤稿輸出過長時改用辨識稿，範圍 1.2～10，短句另有容許長度。 |
 | `custom_system_prompt` | `""` | 一般口述的額外指示，會與符合的情境指示合併。 |
 | `auto_start_local_server` | `true` | 需啟用本機潤稿，且網址須配合管理埠。自行管理服務時請關閉。 |

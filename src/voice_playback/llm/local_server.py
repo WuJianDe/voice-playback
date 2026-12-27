@@ -75,7 +75,7 @@ def build_llama_server_args(
         "--port",
         str(port),
         "--ctx-size",
-        "2048",
+        "4096",
         "--n-gpu-layers",
         "99",
         "--flash-attn",

@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
+from concurrent.futures import CancelledError
 from typing import Any
 
 import httpx
@@ -59,11 +61,56 @@ def is_output_anomalous(raw_text: str, refined_text: str, max_length_ratio: floa
     return ref_len > allowed_max
 
 
+_TOKEN_RE = re.compile(
+    r"```.*?(?:```|\Z)|`[^`\n]*`|https?://[^\s，。！？、；]+|[!-_a-~]+|.",
+    re.DOTALL | re.IGNORECASE,
+)
+_REFINEMENT_BUDGET = 60.0
+
+
+def split_long_transcript(text: str, max_chars: int = 320) -> list[str]:
+    """保留原始分隔字元。英文單字、網址和反引號程式碼不從中切開。"""
+    if max_chars < 1:
+        raise ValueError("分段長度須大於零")
+    parts: list[str] = []
+    start = 0
+    while len(text) - start > max_chars:
+        limit = start + max_chars
+        end = sentence = pause = start
+        for match in _TOKEN_RE.finditer(text, start):
+            if match.end() > limit:
+                if end == start:
+                    end = match.end()  # 單個過長的網址或程式碼保留原文
+                break
+            end = match.end()
+            if text[end - 1] in "。！？!?.\n":
+                sentence = end
+            elif text[end - 1].isspace() or text[end - 1] in "，；、":
+                pause = end
+        # 避免為了靠近開頭的標點而切出很短的一段。
+        for candidate in (sentence, pause):
+            if candidate - start >= max(1, max_chars // 2):
+                end = candidate
+                break
+        parts.append(text[start:end])
+        start = end
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
+
+
+def _compute_dynamic_timeout(base_timeout: float, char_count: int) -> float:
+    """依文字長度動態給予充裕超時，避免長錄音白白觸發固定 8 秒超時。"""
+    scaled = 6.0 + char_count * 0.04
+    return max(base_timeout, min(35.0, scaled))
+
+
 class OpenAICompatibleRefiner:
     """支援本機 llama-server (Qwen4) / Ollama / 雲端 OpenAI-Compatible API 的潤稿器。"""
 
     def __init__(self, config: LLMConfig, client: httpx.Client | None = None) -> None:
         self._config = config
+        self._fixed_headers: dict[str, str] | None = None
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=config.timeout_seconds)
 
@@ -76,7 +123,14 @@ class OpenAICompatibleRefiner:
         if self._owns_client:
             self._client.close()
 
+    def snapshot(self) -> OpenAICompatibleRefiner:
+        refiner = OpenAICompatibleRefiner(self._config.model_copy(deep=True), self._client)
+        refiner._fixed_headers = refiner._headers()
+        return refiner
+
     def _headers(self) -> dict[str, str]:
+        if self._fixed_headers is not None:
+            return self._fixed_headers
         headers = {"Content-Type": "application/json"}
         if self._config.provider == "cloud":
             api_key = get_llm_api_key()
@@ -115,11 +169,84 @@ class OpenAICompatibleRefiner:
         target_app: str = "",
         strength_override: LLMStrength | None = None,
         custom_prompt_override: str = "",
+        on_progress: Callable[[int, int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> LLMResult:
         raw = transcript.strip()
         if not raw or not self._config.enabled:
             return LLMResult(text=raw, latency_ms=0, model="", degraded=False)
 
+        session = self if self._fixed_headers is not None else self.snapshot()
+        parts = split_long_transcript(raw) if len(raw) > 380 else [raw]
+        started = time.monotonic()
+        deadline = started + _REFINEMENT_BUDGET
+        output: list[str] = []
+        failures = 0
+        reason = ""
+        model = session._config.model
+        for idx, part in enumerate(parts):
+            if cancelled and cancelled():
+                raise CancelledError
+            remaining = deadline - time.monotonic()
+            if failures >= 2 or remaining <= 0:
+                reason = "連續潤稿失敗" if failures >= 2 else "潤稿總時間已達上限"
+                output.extend(parts[idx:])
+                break
+            core = part.strip()
+            if len(raw) > 380 and len(core) > 320:
+                reason = reason or "單一網址或程式碼超過分段上限"
+                output.append(part)
+                continue
+            if not core:
+                output.append(part)
+                continue
+            if on_progress and len(parts) > 1:
+                on_progress(idx + 1, len(parts))
+                if cancelled and cancelled():
+                    raise CancelledError
+            result = session._refine_single(
+                core,
+                remaining=remaining,
+                glossary=glossary,
+                target_app=target_app,
+                strength_override=strength_override,
+                custom_prompt_override=custom_prompt_override,
+            )
+            if cancelled and cancelled():
+                raise CancelledError
+            if time.monotonic() >= deadline:
+                output.extend(parts[idx:])
+                reason = "潤稿總時間已達上限"
+                break
+            model = result.model or model
+            if result.degraded:
+                failures += 1
+                reason = reason or result.reason
+                output.append(part)
+            else:
+                failures = 0
+                output.append(part.replace(core, result.text, 1))
+
+        if reason and len(parts) > 1:
+            reason = reason.split("，")[0] + "，未完成段落保留原文"
+        return LLMResult(
+            text="".join(output),
+            latency_ms=int((time.monotonic() - started) * 1000),
+            model=model,
+            degraded=bool(reason),
+            reason=reason,
+        )
+
+    def _refine_single(
+        self,
+        raw: str,
+        *,
+        remaining: float,
+        glossary: str = "",
+        target_app: str = "",
+        strength_override: LLMStrength | None = None,
+        custom_prompt_override: str = "",
+    ) -> LLMResult:
         merged_custom = "\n".join(
             part
             for part in (
@@ -153,9 +280,12 @@ class OpenAICompatibleRefiner:
                 payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         url = f"{self._config.base_url.rstrip('/')}/chat/completions"
+        eff_timeout = min(
+            remaining, _compute_dynamic_timeout(self._config.timeout_seconds, len(raw))
+        )
         req_timeout = httpx.Timeout(
-            self._config.timeout_seconds,
-            connect=0.6 if self._config.provider == "local" else 4.0,
+            eff_timeout,
+            connect=min(remaining, 0.6 if self._config.provider == "local" else 4.0),
         )
         t0 = time.perf_counter()
         try:
@@ -172,6 +302,14 @@ class OpenAICompatibleRefiner:
             choices = data.get("choices") or []
             content = ""
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason") in ("length", "content_filter"):
+                    return LLMResult(
+                        text=raw,
+                        latency_ms=latency_ms,
+                        model=self._config.model,
+                        degraded=True,
+                        reason="潤稿輸出遭截斷或過濾，已改用原始辨識",
+                    )
                 msg = choices[0].get("message") or {}
                 content = str(msg.get("content") or "")
 
@@ -194,13 +332,13 @@ class OpenAICompatibleRefiner:
             )
         except httpx.TimeoutException:
             latency_ms = int((time.perf_counter() - t0) * 1000)
-            logger.warning("LLM 潤稿超時（%.1fs），自動降級回原文", self._config.timeout_seconds)
+            logger.warning("LLM 潤稿超時（%.1fs），自動降級回原文", eff_timeout)
             return LLMResult(
                 text=raw,
                 latency_ms=latency_ms,
                 model=self._config.model,
                 degraded=True,
-                reason="潤稿超時，已貼上原始辨識",
+                reason="潤稿超時，已改用原始辨識",
             )
         except httpx.ConnectError:
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -210,7 +348,7 @@ class OpenAICompatibleRefiner:
                 latency_ms=latency_ms,
                 model=self._config.model,
                 degraded=True,
-                reason="無法連線潤稿伺服器，已貼上原始辨識",
+                reason="無法連線潤稿伺服器，已改用原始辨識",
             )
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -220,7 +358,7 @@ class OpenAICompatibleRefiner:
                 latency_ms=latency_ms,
                 model=self._config.model,
                 degraded=True,
-                reason="潤稿失敗，已貼上原始辨識",
+                reason="潤稿失敗，已改用原始辨識",
             )
 
     def edit_text(
@@ -277,6 +415,14 @@ class OpenAICompatibleRefiner:
             choices = data.get("choices") or []
             content = ""
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason") in ("length", "content_filter"):
+                    return LLMResult(
+                        text=selected,
+                        latency_ms=latency_ms,
+                        model=self._config.model,
+                        degraded=True,
+                        reason="改寫輸出遭截斷或過濾，未覆蓋原文",
+                    )
                 msg = choices[0].get("message") or {}
                 content = str(msg.get("content") or "")
 

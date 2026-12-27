@@ -6,6 +6,7 @@
 
 ### Added
 
+- 「一般與快捷鍵」可調整單次錄音上限。分段辨識與潤稿顯示進度，處理中可按取消鍵。辨識缺段或焦點改變時，可在「歷史紀錄」取回未貼上的文字。
 - 新增[設定與 CLI 參考](docs/CONFIGURATION.md)、[隱私與備份](docs/PRIVACY.md)、[故障排除](docs/TROUBLESHOOTING.md)與[開發指南](CONTRIBUTING.md)。
 - 在 [.env.example](.env.example) 補列 `VOICE_PLAYBACK_DATA_DIR` 與 `VOICE_PLAYBACK_MODELS_DIR`，說明環境變數的讀取方式。
 
@@ -13,12 +14,14 @@
 
 - [快速開始](README.md)分開說明 CPU 純轉錄和本機 AI 潤稿。補充 `--setup-fast` 寫入的設定、需另備的 `llama-server.exe` 和連線驗證方式。
 - [技術規格](docs/SPEC.md)修正狀態圖、語音改寫失敗時的處理、詞典支援範圍、剪貼簿還原限制和分項測速的解讀。
-- 開發中的[長錄音調整](docs/SPEC.md#開發中的長錄音調整)包含錄音上限、預覽、語音分段及長文潤稿的變動，尚未納入 0.1.0。
+- [長錄音](docs/SPEC.md#長錄音處理)預設上限改為 600 秒，最長 1,800 秒。預覽只取尾端 5 秒，辨識每段最多 25 秒，長文分段潤稿。自動啟動的 4B 伺服器上下文改為 4,096 tokens。
+- 每次錄音固定辨識和潤稿設定。部分辨識失敗時不自動貼上。潤稿遭截斷、連續失敗或用完時間預算時保留未完成段落的原文。
 
 ## [0.1.0] - 2026-12-26
 
 ### Added
-- **極速雙層本機語音管線**：
+
+- 「一般與快捷鍵」可調整單次錄音上限。分段辨識與潤稿顯示進度，處理中可按取消鍵。辨識缺段或焦點改變時，可在「歷史紀錄」取回未貼上的文字。- **極速雙層本機語音管線**：
   - 內建 `SenseVoiceSmall INT8`（`sherpa-onnx`，CPU 推論、零 VRAM，5 秒音訊實測 ~110 ms）與 `faster-whisper`（CTranslate2 + CUDA 12.9／cuDNN 9 DLL 自動註冊，支援 `turbo`、`breeze-asr-25`、`medium`、`large-v3`、`small`），並提供 OpenAI-Compatible 雲端 STT 備援。
   - 內建 Silero VAD（ONNX）靜音裁切、OpenCC 繁體校正（`s2tw`／`s2twp`）與 Whisper 幻覺句過濾。
 - **AI 智慧潤稿與 Speak-to-Edit 語音改寫**：

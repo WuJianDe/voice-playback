@@ -140,6 +140,7 @@ class GlobalHotkeyListener:
         self._lock = threading.RLock()
         self._paused = False
         self._recording_active = False
+        self._processing_cancel: threading.Event | None = None
         self._hotkey_engaged = False
         self._engaged_kind: str | None = None
         self._pressed_at = 0.0
@@ -169,6 +170,11 @@ class GlobalHotkeyListener:
             self._hotkey_engaged = False
             self._engaged_kind = None
             self._pressed_vks.clear()
+
+    def set_processing_cancel(self, event: threading.Event | None) -> None:
+        """處理期間只需設定旗標，避免背景回呼延遲到下一次錄音。"""
+        with self._lock:
+            self._processing_cancel = event
 
     def set_recording_state(self, active: bool) -> None:
         """由外部控制器同步錄音狀態（例如達上限自動停止時）。"""
@@ -296,6 +302,10 @@ class GlobalHotkeyListener:
 
             if is_down:
                 self._pressed_vks.add(vk)
+
+                if self._processing_cancel is not None and self._cancel.matches(self._pressed_vks):
+                    self._processing_cancel.set()
+                    return True
 
                 # 錄音中按下取消鍵（Esc）
                 if self._recording_active and self._cancel.matches(self._pressed_vks):

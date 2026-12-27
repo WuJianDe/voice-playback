@@ -39,12 +39,9 @@ from voice_playback.core.profiles import AppProfile
 from voice_playback.platform.win32.autostart import is_autostart_enabled
 from voice_playback.platform.win32.hotkey import parse_hotkey
 from voice_playback.secrets import (
-    LLM_API_KEY_NAME,
-    STT_API_KEY_NAME,
     get_llm_api_key,
     get_stt_api_key,
     mask_secret,
-    set_secret,
 )
 from voice_playback.stt.model_manager import list_model_statuses
 from voice_playback.ui.widgets.hotkey_recorder import HotkeyRecorderWidget
@@ -123,6 +120,7 @@ class SettingsWindow(QMainWindow):
         controller.llm_status_changed.connect(self._on_llm_status)
         controller.model_task_finished.connect(self._on_model_task_finished)
         controller.history_updated.connect(self.refresh_history)
+        controller.recovery_available.connect(self._show_recovery)
         controller.history_updated.connect(self.refresh_stats)
         controller.config_changed.connect(self._load_config_into_ui)
 
@@ -167,6 +165,7 @@ class SettingsWindow(QMainWindow):
         return f"🟢 已啟用 — 按住 {key} 說話，放開自動貼上"
 
     def _on_controller_state(self, state: str, detail: str) -> None:
+        self._quick_pause_btn.setEnabled(state != "injecting")
         if state == "paused":
             self._quick_status_lbl.setText("⏸️ 已暫停全域快捷鍵監聽（點右側按鈕恢復）")
             self._quick_pause_btn.setText("恢復監聽")
@@ -174,20 +173,25 @@ class SettingsWindow(QMainWindow):
             mode = self.controller.config.hotkey.trigger_mode
             key = self.controller.config.hotkey.dictation_key
             stop_hint = f"再按 {key} 結束" if mode == "toggle" else "放開結束"
-            self._quick_status_lbl.setText(f"🔴 錄音中（{detail}）… {stop_hint}，按 Esc 取消")
+            cancel = self.controller.config.hotkey.cancel_key
+            self._quick_status_lbl.setText(f"🔴 錄音中（{detail}）… {stop_hint}，按 {cancel} 取消")
             self._quick_pause_btn.setText("暫停監聽")
         elif state in ("loading", "transcribing", "refining", "injecting"):
             self._quick_status_lbl.setText(f"🔵 {detail or '處理中…'}")
+            self._quick_pause_btn.setText("取消處理" if state != "injecting" else "貼上中")
         else:
             self._quick_status_lbl.setText(self._idle_hint_text())
             self._quick_pause_btn.setText("暫停監聽")
 
     def _on_quick_llm_toggled(self, checked: bool) -> None:
-        if checked != self.controller.config.llm.enabled:
+        if checked != self.controller.preferences.llm.enabled:
             self.controller.toggle_llm_enabled(checked)
 
     def _on_quick_pause(self) -> None:
-        self.controller.toggle_pause()
+        if self.controller.current_state in ("loading", "transcribing", "refining"):
+            self.controller.cancel_recording()
+        else:
+            self.controller.toggle_pause()
 
     def _launch_local_qwen4(self, bat_path: Path) -> None:
         ok, _ = self.controller.test_llm_connection()
@@ -242,7 +246,7 @@ class SettingsWindow(QMainWindow):
         hk_form.addRow("選取文字語音改寫鍵：", self._edit_key_widget)
 
         self._cancel_key_edit = QLineEdit()
-        hk_form.addRow("取消錄音鍵：", self._cancel_key_edit)
+        hk_form.addRow("取消錄音或處理鍵：", self._cancel_key_edit)
         layout.addWidget(hk_group)
 
         audio_group = QGroupBox("音訊、即時預覽與系統行為")
@@ -292,6 +296,11 @@ class SettingsWindow(QMainWindow):
         self._restore_clip_check = QCheckBox("貼上完成後自動還原原本的剪貼簿文字")
         audio_form.addRow("", self._restore_clip_check)
 
+        self._record_limit_spin = QSpinBox()
+        self._record_limit_spin.setRange(5, 1800)
+        self._record_limit_spin.setSuffix(" 秒")
+        audio_form.addRow("單次錄音上限：", self._record_limit_spin)
+
         self._retention_spin = QSpinBox()
         self._retention_spin.setRange(0, 3650)
         self._retention_spin.setSuffix(" 天（0 = 零留存不記錄歷史）")
@@ -300,7 +309,7 @@ class SettingsWindow(QMainWindow):
 
         save_row = QHBoxLayout()
         save_row.addStretch()
-        btn = QPushButton("儲存設定並立即套用")
+        btn = QPushButton("儲存設定")
         btn.clicked.connect(self._save_all_settings)
         save_row.addWidget(btn)
         layout.addLayout(save_row)
@@ -472,7 +481,7 @@ class SettingsWindow(QMainWindow):
         warmup_btn.clicked.connect(self.controller.warmup_stt_async)
         unload_btn = QPushButton("釋放 GPU 顯存")
         unload_btn.clicked.connect(self.controller.unload_stt_model)
-        save_btn = QPushButton("儲存設定並立即套用")
+        save_btn = QPushButton("儲存設定")
         save_btn.clicked.connect(self._save_all_settings)
         status_row.addWidget(self._model_status_label, 1)
         status_row.addWidget(warmup_btn)
@@ -491,7 +500,7 @@ class SettingsWindow(QMainWindow):
         self._stt_form.setRowVisible(self._stt_key_widget, engine == "openai_compatible")
 
     def refresh_model_table(self) -> None:
-        cfg_stt = self.controller.config.stt
+        cfg_stt = self.controller.preferences.stt
         active_alias = (
             "sensevoice"
             if cfg_stt.engine == "sensevoice"
@@ -545,9 +554,13 @@ class SettingsWindow(QMainWindow):
                 self._stt_model_combo.setCurrentIndex(idx)
             else:
                 self._stt_model_combo.setCurrentText(alias)
-        self._save_all_settings(show_notice=False)
+        if not self._save_all_settings(show_notice=False):
+            return
         self.refresh_model_table()
-        self._model_status_label.setText(f"已切換為模型：{alias}")
+        if self.controller.current_state in ("idle", "paused"):
+            self._model_status_label.setText(f"已切換為模型：{alias}")
+        else:
+            self._model_status_label.setText(f"下次錄音使用模型：{alias}")
 
     def _on_download_selected_model(self) -> None:
         alias = self._selected_model_alias()
@@ -650,7 +663,7 @@ class SettingsWindow(QMainWindow):
         self._llm_health_label = QLabel("")
         test_btn = QPushButton("測試 LLM 連線")
         test_btn.clicked.connect(self._on_test_llm)
-        save_btn = QPushButton("儲存設定並立即套用")
+        save_btn = QPushButton("儲存設定")
         save_btn.clicked.connect(self._save_all_settings)
         action_row.addWidget(self._llm_health_label, 1)
         action_row.addWidget(test_btn)
@@ -691,7 +704,8 @@ class SettingsWindow(QMainWindow):
         self._llm_timeout_spin.setValue(6.0)
 
     def _on_test_llm(self) -> None:
-        self._save_all_settings(show_notice=False)
+        if not self._save_all_settings(show_notice=False):
+            return
         ok, msg = self.controller.test_llm_connection()
         self._llm_health_label.setText(f"{'✅' if ok else '⚠️'} {msg}")
 
@@ -970,6 +984,27 @@ class SettingsWindow(QMainWindow):
         layout = QVBoxLayout(tab)
 
         search_row = QHBoxLayout()
+        self._recovery_box = QGroupBox("最近一次未貼上文字（僅暫存於記憶體）")
+        recovery = QVBoxLayout(self._recovery_box)
+        self._recovery_reason = QLabel()
+        self._recovery_reason.setTextFormat(Qt.TextFormat.PlainText)
+        self._recovery_text = QPlainTextEdit()
+        self._recovery_text.setReadOnly(True)
+        self._recovery_text.setMaximumHeight(100)
+        recovery.addWidget(self._recovery_reason)
+        recovery.addWidget(self._recovery_text)
+        actions = QHBoxLayout()
+        copy_btn = QPushButton("複製暫存文字")
+        copy_btn.clicked.connect(
+            lambda: QGuiApplication.clipboard().setText(self._recovery_text.toPlainText())
+        )
+        discard_btn = QPushButton("清除暫存")
+        discard_btn.clicked.connect(self._discard_recovery)
+        actions.addWidget(copy_btn)
+        actions.addWidget(discard_btn)
+        recovery.addLayout(actions)
+        self._recovery_box.hide()
+        layout.addWidget(self._recovery_box)
         self._history_search_edit = QLineEdit()
         self._history_search_edit.setPlaceholderText("搜尋歷史文字或軟體名稱…")
         self._history_search_edit.textChanged.connect(self.refresh_history)
@@ -1009,6 +1044,16 @@ class SettingsWindow(QMainWindow):
         layout.addLayout(btn_row)
 
         self._tabs.addTab(tab, "歷史紀錄")
+
+    def _show_recovery(self, reason: str, text: str) -> None:
+        self._recovery_reason.setText(reason)
+        self._recovery_text.setPlainText(text)
+        self._recovery_box.show()
+
+    def _discard_recovery(self) -> None:
+        self._recovery_box.hide()
+        self._recovery_reason.clear()
+        self._recovery_text.clear()
 
     def refresh_history(self) -> None:
         records = self.controller.database.list_transcriptions(
@@ -1051,6 +1096,7 @@ class SettingsWindow(QMainWindow):
         ans = QMessageBox.question(self, "確認清空", "確定要刪除所有轉錄歷史紀錄嗎？")
         if ans == QMessageBox.StandardButton.Yes:
             self.controller.database.clear_transcriptions()
+            self._discard_recovery()
             self.refresh_history()
             self.refresh_stats()
 
@@ -1124,7 +1170,7 @@ class SettingsWindow(QMainWindow):
         self._quick_llm_check.blockSignals(True)
         self._quick_llm_check.setChecked(cfg.llm.enabled)
         self._quick_llm_check.blockSignals(False)
-        if not self.controller.is_paused:
+        if self.controller.current_state == "idle":
             self._quick_status_lbl.setText(self._idle_hint_text())
 
         idx = self._trigger_mode_combo.findData(cfg.hotkey.trigger_mode)
@@ -1148,6 +1194,7 @@ class SettingsWindow(QMainWindow):
         if inj_idx >= 0:
             self._inject_method_combo.setCurrentIndex(inj_idx)
         self._restore_clip_check.setChecked(cfg.injection.restore_clipboard)
+        self._record_limit_spin.setValue(cfg.audio.max_record_seconds)
         self._retention_spin.setValue(cfg.privacy.history_retention_days)
 
         eng_idx = self._stt_engine_combo.findData(cfg.stt.engine)
@@ -1192,7 +1239,7 @@ class SettingsWindow(QMainWindow):
         self._llm_custom_prompt_edit.setPlainText(cfg.llm.custom_system_prompt)
         self._llm_key_status.setText(mask_secret(get_llm_api_key()))
 
-    def _save_all_settings(self, *, show_notice: bool = True) -> None:
+    def _save_all_settings(self, *, show_notice: bool = True) -> bool:
         dictation_key = self._dictation_key_widget.text()
         edit_key = self._edit_key_widget.text()
         cancel_key = self._cancel_key_edit.text().strip() or "escape"
@@ -1203,7 +1250,7 @@ class SettingsWindow(QMainWindow):
                 parse_hotkey(edit_key)
         except ValueError as exc:
             QMessageBox.warning(self, "快捷鍵格式錯誤", str(exc))
-            return
+            return False
 
         model_val = self._stt_model_combo.currentData()
         if not model_val or self._stt_model_combo.currentText() != self._stt_model_combo.itemText(
@@ -1211,7 +1258,7 @@ class SettingsWindow(QMainWindow):
         ):
             model_val = self._stt_model_combo.currentText().strip()
 
-        cfg = self.controller.config.model_copy(deep=True)
+        cfg = self.controller.preferences.model_copy(deep=True)
         cfg.hotkey.trigger_mode = self._trigger_mode_combo.currentData()
         cfg.hotkey.dictation_key = dictation_key
         cfg.hotkey.edit_command_key = edit_key
@@ -1227,6 +1274,7 @@ class SettingsWindow(QMainWindow):
 
         cfg.injection.method = self._inject_method_combo.currentData()
         cfg.injection.restore_clipboard = self._restore_clip_check.isChecked()
+        cfg.audio.max_record_seconds = self._record_limit_spin.value()
         cfg.privacy.history_retention_days = self._retention_spin.value()
 
         cfg.stt.engine = self._stt_engine_combo.currentData()
@@ -1250,18 +1298,22 @@ class SettingsWindow(QMainWindow):
         cfg.llm.timeout_seconds = self._llm_timeout_spin.value()
         cfg.llm.custom_system_prompt = self._llm_custom_prompt_edit.toPlainText().strip()
 
-        new_llm_key = self._llm_api_key_edit.text().strip()
-        if new_llm_key:
-            set_secret(LLM_API_KEY_NAME, new_llm_key)
-            self._llm_api_key_edit.clear()
-
-        new_stt_key = self._stt_api_key_edit.text().strip()
-        if new_stt_key:
-            set_secret(STT_API_KEY_NAME, new_stt_key)
-            self._stt_api_key_edit.clear()
-
-        self.controller.apply_config(cfg, persist=True, sync_autostart=True)
+        try:
+            self.controller.apply_config(
+                cfg,
+                stt_key=self._stt_api_key_edit.text().strip(),
+                llm_key=self._llm_api_key_edit.text().strip(),
+            )
+        except (RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "儲存失敗", str(exc))
+            return False
+        self._llm_api_key_edit.clear()
+        self._stt_api_key_edit.clear()
         self._llm_key_status.setText(mask_secret(get_llm_api_key()))
         self._stt_key_status.setText(mask_secret(get_stt_api_key()))
         if show_notice:
-            QMessageBox.information(self, "已儲存", "設定已儲存並立即套用。")
+            msg = "設定已儲存並立即套用。"
+            if self.controller.current_state not in ("idle", "paused"):
+                msg = "設定已儲存，這次錄音處理結束後套用。"
+            QMessageBox.information(self, "已儲存", msg)
+        return True
