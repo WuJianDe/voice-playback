@@ -4,129 +4,96 @@
 [![Platform Windows 11](https://img.shields.io/badge/Platform-Windows%2011-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
-**Windows 11 本機優先的即時語音轉文字與 AI 智慧潤稿桌面工具** — 結合 [Handy](https://github.com/cjpais/Handy) 的本機隱私與跨軟體秒貼體驗，以及 Typeless 風格的 AI 同音糾錯、去贅詞、句中自我修正、情境感知與語音改寫能力，針對 **台灣繁體中文與中英技術混講工作流** 最佳化。
+在 Windows 11 的輸入框按一下 **右 Alt**，說完再按一次，Voice Playback 就會把辨識結果貼到游標所在處。也可以先選取一段文字，用語音指示 AI 翻譯或改寫。
 
-> 在 **NVIDIA RTX 5060 Laptop (8GB VRAM)** 實測：以 **SenseVoiceSmall ONNX（0 VRAM）＋ 純 GPU Qwen3-4B** 全離線運作，從停止說話到潤稿完成貼上僅需 **0.27 ～ 0.46 秒**。
+預設的 SenseVoiceSmall 在 CPU 上辨識，支援台灣繁體中文與中英混講。**只用語音輸入時，不需要獨立顯示卡或 API 金鑰。** AI 潤稿預設開啟，使用前需另外準備本機模型伺服器，或設定其他服務。
 
----
-
-## 核心特色
-
-- **跨軟體全域快捷鍵**：在任何輸入框（瀏覽器、LINE、VS Code、Word、Windows Terminal）觸發語音輸入；支援 **按一下切換（Toggle，預設）**、**按住說話（Push-to-Talk）**、**混合智慧**三種模式，錄音中按 `Esc` 立即取消。
-- **Speak-to-Edit 語音改寫**：先選取任意軟體中的文字，再按 `Ctrl + Shift + Space` 口述指令（如「翻成自然英文」「改正式一點」「整理成條列」），自動擷取、改寫並覆蓋貼回原處。
-- **無焦點懸浮波形窗＋即時字幕預覽**：透明置頂絕不搶焦點，支援多螢幕自動跟隨滑鼠所在螢幕，即時繪製 30 FPS 音量波形並在錄音中顯示即時文字草稿。
-- **雙本機語音引擎熱切換**：
-  - `SenseVoiceSmall INT8`（`sherpa-onnx`，CPU 推論、0 VRAM，5 秒音訊 ~110 ms）
-  - `faster-whisper`（CTranslate2 + CUDA 12.9／cuDNN 9 DLL 自動註冊，支援 `turbo`、`breeze-asr-25` 聯發科台灣微調版、`medium`、`large-v3`、`small`）
-  - 另支援 OpenAI / Groq Whisper 雲端 API 備援。
-- **AI 智慧潤稿（預設 100% 離線）**：
-  - 內建本機純 GPU `llama-server` 背景無黑窗自動啟停與 KV 快取預熱（預設對接 `Qwen3-4B-Instruct-2507 Q4_K_M`，關閉軟體自動釋放顯存）。
-  - 亦可一鍵切換 Ollama、LM Studio 或雲端 OpenAI-Compatible API（Gemini / OpenAI / Groq），並具備 XML 防注入隔離、長度異常防幻覺與超時自動降級保護。
-- **App 情境感知與個人詞典**：依目前焦點視窗進程與標題（含瀏覽器分頁如 Gmail／Notion）自動切換潤稿風格與貼上按鍵；個人詞典同時強化語音辨識、LLM 提示詞與確定性後處理替換。
-- **零等待音訊與安全注入**：麥克風常駐預熱環形緩衝（<1 ms 開錄、180 ms 防吃首字）、USB 麥克風熱插拔自動重整、背景非同步剪貼簿還原、終端機自動 `Ctrl+Shift+V` 與系統管理員視窗（UIPI）偵測提醒。
-- **相容 Windows 11 Smart App Control**：透過 `uv` 執行已簽署 Python runtime 與 `wscript.exe` 無黑窗啟動器，免打包未簽署 `.exe`。
-
----
-
-## 系統架構
-
-```mermaid
-flowchart LR
-    HK["Win32 全域快捷鍵"] --> CTRL["PipelineController 狀態機"]
-    MIC["預熱麥克風環形緩衝"] --> VAD["Silero VAD ONNX"]
-    VAD --> STT["SenseVoiceSmall / faster-whisper"]
-    STT --> NORM["OpenCC 繁體校正與幻覺過濾"]
-    NORM --> LLM["純 GPU 4B / OpenAI-Compat 潤稿"]
-    CTX["焦點視窗 App 情境規則"] --> LLM
-    DICT["個人詞典"] --> STT
-    DICT --> LLM
-    LLM --> INJ["Win32 SendInput 貼上與非同步還原"]
-    CTRL --> HUD["無焦點懸浮波形與預覽窗"]
-    INJ --> DB["SQLite 歷史與使用統計"]
-```
-
----
-
-## 實機效能參考（Windows 11 + RTX 5060 Laptop 8GB）
-
-| 模組／模型 | 裝置與記憶體 | 實測耗時 | 備註 |
-| :--- | :--- | :--- | :--- |
-| **`SenseVoiceSmall INT8`**（預設 STT） | CPU (ONNX)／**0 MB VRAM** | **110 ms**（5 秒音訊） | 載入 1.02s，極速不佔顯卡 |
-| **`faster-whisper turbo`** | RTX 5060 (`float16`, `beam=1`)／~1.6 GB VRAM | **235 ms**（5 秒音訊） | 載入 2.08s，中英原生準度穩 |
-| **`Qwen3-4B-Instruct-2507 Q4_K_M`**（預設 LLM） | RTX 5060 全 GPU／~2.8 GB VRAM | **164～351 ms**（熱機） | Prompt 1,548 tok/s，生成 83 tok/s |
-| **Speak-to-Edit 語音改寫** | RTX 5060 全 GPU | **163 ms** | 選取翻譯／改寫 |
-| **端到端總延遲（預設組合）** | ~2.8 GB VRAM | **0.27 ～ 0.46 秒** | 含背景非同步剪貼簿還原 |
-
----
+[設定與指令](docs/CONFIGURATION.md) · [隱私與備份](docs/PRIVACY.md) · [故障排除](docs/TROUBLESHOOTING.md) · [技術規格](docs/SPEC.md) · [參與開發](CONTRIBUTING.md)
 
 ## 快速開始
 
-### 系統需求
-- Windows 11（64-bit）
-- [`uv`](https://docs.astral.sh/uv/)（安裝指令：`winget install --id=astral-sh.uv -e`）
-- 選配：NVIDIA GPU（支援 CUDA 12.x，供 `faster-whisper` GPU 加速與純 GPU `llama-server` 潤稿）
+### 1. 安裝工具與套件
 
-### 1. 下載與安裝依賴
+使用 Windows 11 x64 和 PowerShell。初次安裝套件、下載模型需要連網。已安裝 [Git](https://git-scm.com/install/windows) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/) 的人可以跳過這兩行。
+
 ```powershell
-git clone git@github.com:WuJianDe/voice-playback.git
-cd voice-playback
-uv sync --python 3.12
+winget install --id Git.Git -e --source winget
+winget install --id astral-sh.uv -e
 ```
 
-### 2. 一鍵下載極速本機模型（SenseVoiceSmall + Qwen3-4B）
+重新開啟 PowerShell，在要存放專案的資料夾執行下列指令。若已有原始碼，直接在專案根目錄執行 `uv sync` 那一行即可。uv 會準備 Python 3.12 和虛擬環境。
+
+```powershell
+git clone https://github.com/WuJianDe/voice-playback.git
+Set-Location .\voice-playback
+uv sync --locked --python 3.12
+```
+
+### 2. 先用 CPU 試一次語音輸入
+
+```powershell
+uv run voice-playback --download sensevoice
+uv run voice-playback --show-settings
+```
+
+1. 在「語音模型（STT）」確認選用 SenseVoiceSmall。第一次載入可能需要等幾秒。
+2. 在「AI 潤稿（4B / Qwen4）」取消勾選「啟用 AI 語意校對與潤稿」。不需要語音改寫時，也可在「一般與快捷鍵」清空「選取文字語音改寫鍵」。按「儲存設定並立即套用」。
+3. 到「一般與快捷鍵」選擇麥克風，邊說話邊按「測試麥克風」。若更換裝置，記得再儲存。
+4. 打開記事本，按一下右 Alt，說「今天下午三點開會」，再按一次右 Alt。等文字貼上後再切換視窗。若沒有文字，請看[故障排除](docs/TROUBLESHOOTING.md)。
+
+關閉設定視窗後，程式會留在系統匣。要結束程式並釋放麥克風，請在系統匣圖示按右鍵選「結束程式」。
+
+### 3. 選用本機 AI 潤稿
+
+如果想讓 AI 移除贅詞、修正口誤，或改寫選取文字，可搭配 Qwen3-4B。已有 Ollama、LM Studio 或其他相容服務時，可跳過本機 4B 的安裝，依[設定指南](docs/CONFIGURATION.md#自行管理的服務與雲端-api)填入端點和模型名稱，重新勾選潤稿並儲存。若先前清空了改寫鍵，請一併重新設定。
+
+使用專案的本機 4B 方案時，先準備可執行的 [llama-server.exe](https://github.com/ggml-org/llama.cpp/releases)。從系統匣結束程式，用下列指令找到設定檔。若已自訂設定，請先備份該檔。
+
+```powershell
+uv run voice-playback --config-path
+```
+
+接著下載 SenseVoiceSmall 和 Qwen3-4B 模型。**這個指令會改寫部分音訊、辨識及潤稿設定，不會安裝 `llama-server.exe`。**
+
 ```powershell
 uv run voice-playback --setup-fast
 ```
-> 若僅需下載特定 `faster-whisper` 模型（例如 `turbo` 或聯發科台灣微調版 `breeze-asr-25`），可執行 `uv run voice-playback --download turbo` 或在主視窗「語音模型（STT）」分頁一鍵下載。
 
-### 3. 建立桌面一鍵圖示捷徑
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1
-```
+在剛才查到的 `config.toml` 中，把 `[llm]` 下的 `local_server_bin` 改成實際執行檔路徑。這個欄位只能在設定檔修改。
 
-### 4. 一鍵啟用
-雙擊桌面上的 **「Voice Playback」** 圖示即可無黑窗啟動並自動常駐系統匣（執行中再點一次會直接喚醒主視窗，不會重複啟動）。
+再次執行 `uv run voice-playback --show-settings`。若要使用語音改寫，確認「一般與快捷鍵」已設定改寫鍵。等伺服器就緒後，在專案目錄另開 PowerShell，執行 `uv run voice-playback --check-llm`。看到 `degraded=False` 代表範例潤稿成功。完整步驟見[本機 4B 設定](docs/CONFIGURATION.md#本機-4b-潤稿)。
 
----
+### 4. 建立桌面捷徑（選用）
 
-## 日常操作指南
-
-1. **語音輸入**：將游標點進任意輸入框 → 按一下快捷鍵（預設 `Right Alt`，可於設定頁錄製自訂鍵）開始錄音 → 講完再按一下結束，文字即自動潤稿並貼上；錄音中按 `Esc` 立即取消。
-2. **語音改寫（Speak-to-Edit）**：反白選取任意文字 → 按 `Ctrl + Shift + Space` 口述修改指令 → 放開／再按結束即可直接取代原文。
-3. **本機純 GPU 4B 潤稿**：若有安裝 CUDA 版 `llama-server.exe`（可至設定頁「AI 潤稿」指定路徑），啟用「自動無黑窗啟停」後會隨軟體自動啟動並於結束時釋放 VRAM；亦可在同分頁切換為 Ollama、LM Studio、雲端 API 或關閉潤稿（純轉錄）。
-4. **越用越準**：在「個人詞典」新增專有名詞與常見誤聽替換（內建「載入台灣開發範例詞典」）；在「一般與快捷鍵」可隨時點「測試麥克風」確認收音狀態或開啟「登入 Windows 自動啟動」。
-
----
-
-## CLI 診斷與開發指令
+在專案目錄執行下列指令，會建立或更新桌面上的「Voice Playback」捷徑。
 
 ```powershell
-# 檢查 CUDA DLL 與 CTranslate2 GPU 狀態
-uv run voice-playback --check-gpu
-
-# 測試目前設定的 LLM 潤稿端點連線與回應
-uv run voice-playback --check-llm
-
-# 執行交錯 A/B 實機測速（SenseVoice vs turbo + 純 GPU 4B）
-uv run voice-playback --benchmark-ab
-
-# 程式碼檢查與自動化測試（50 項單元測試）
-uv run ruff check src tests
-uv run pytest -v
+.\scripts\create_desktop_shortcut.ps1
 ```
 
----
+捷徑透過 [VoicePlayback.vbs](VoicePlayback.vbs) 啟動並顯示設定視窗。若只想常駐系統匣，可在專案目錄執行 `uv run voice-playback`，或在「一般與快捷鍵」勾選登入 Windows 時自動啟動並儲存。搬移專案後請重新建立捷徑及儲存登入啟動設定。
 
-## 資料與隱私設計
+## 日常操作
 
-- **音訊全程駐留記憶體**：錄音資料預設僅存於 RAM，辨識完成立刻釋放，不寫入硬碟。
-- **設定與本機紀錄**：存放於 `%APPDATA%\VoicePlayback\config.toml` 與 `history.db`（支援於設定中將保留天數設為 `0` 啟用零留存模式）；日誌寫入 `%APPDATA%\VoicePlayback\app.log`。
-- **憑證安全**：雲端 API Key 一律儲存於 Windows 認證管理員（Credential Manager）或環境變數（見 `.env.example`），絕不寫入設定檔與日誌。
+| 想做的事 | 預設操作 |
+| --- | --- |
+| 口述輸入 | 右 Alt 按一下開始，再按一次結束。錄音中按 `Esc` 取消。 |
+| 改成按住說話 | 「一般與快捷鍵」可選按住說話、按一下切換或混合模式，兩組快捷鍵共用觸發模式。 |
+| 語音改寫 | 選取文字後按 `Ctrl+Shift+Space`，說「翻成自然的英文」，再按一次。改寫失敗會保留原文。 |
+| 修正常見誤聽 | 在「個人詞典」新增正確詞彙與誤聽寫法。SenseVoice 會在辨識後套用替換，Whisper 還能接收詞彙提示。 |
+| 依軟體調整語氣與貼上方式 | 在「App 情境規則」設定視窗標題或程式名稱。一般口述會優先比對標題。 |
+| 找回上一段文字 | 有保留歷史時，在「歷史紀錄」搜尋並複製原始辨識或最終文字。 |
 
----
+## 資料會留在哪裡
 
-## 專案文件
+- 本機辨識可選 SenseVoice 或 faster-whisper。若改用雲端辨識，音訊與辨識提示會送到指定服務。文字潤稿與改寫另有自己的端點。**即使關閉一般潤稿，觸發語音改寫仍可能送出選取文字與指令。**
+- 預設會預熱麥克風，在記憶體中保留最近約 180 毫秒的音訊。暫停快捷鍵不會關閉預熱。剪貼簿還原只適用於部分純文字情況，圖片或格式可能遺失。
+- 預設資料夾為 `%APPDATA%\VoicePlayback`，歷史保留 30 天。設為 `0` 只會停止新增，舊資料請到「歷史紀錄」另行清空。詞典、情境規則也在 `history.db` 中。詳見[隱私與資料管理](docs/PRIVACY.md)。
 
-- 完整產品與技術規格書：[docs/SPEC.md](docs/SPEC.md)
-- 版本變更紀錄：[CHANGELOG.md](CHANGELOG.md)
-- 授權條款：[MIT License](LICENSE)
+## 效能與開發
+
+在 Windows 11、RTX 5060 Laptop 8 GB 的既有紀錄中，5 秒測試音訊的 SenseVoice 辨識約 110 毫秒，faster-whisper turbo 約 235 毫秒。Qwen3-4B 熱機潤稿另需約 164～351 毫秒。這些是分項參考值。懸浮窗的耗時只加總辨識和模型請求，未涵蓋從停止錄音到文字出現的全部時間。
+
+[技術規格與測速方法](docs/SPEC.md) · [開發與測試流程](CONTRIBUTING.md) · [版本紀錄](CHANGELOG.md) · [MIT 授權](LICENSE)
+
+本專案的操作方式參考 [Handy](https://github.com/cjpais/Handy) 與 Typeless。

@@ -1,87 +1,152 @@
-# 即時語音轉文字桌面軟體 — 完整產品與技術規格書
+# Voice Playback 產品與技術規格
 
-> 本規格書以 **Windows 11 + NVIDIA RTX 5060 Laptop 8GB VRAM** 本機環境為基準，整合 **Handy**（本機隱私、全域快捷鍵、零延遲自動貼上）與 **Typeless**（AI 語意潤稿、去贅詞、自我修正、情境感知、個人詞典與語音改寫）的核心能力，並針對**台灣繁體中文與中英夾雜工作流**深度最佳化。
+Voice Playback 是 Windows 11 x64 的語音輸入桌面工具，使用 Python 3.12、uv 和 PySide6。主要情境是繁體中文口述、中英技術詞彙混講，以及在目前的編輯器中改寫選取文字。預設在本機辨識、連線到本機文字模型，使用者也可分別指定外部服務。
 
----
+本文以 0.1.0 為基準。[開發中的長錄音調整](#開發中的長錄音調整)另列。日常操作見 [README](../README.md)，欄位、模型與 CLI 見[設定指南](CONFIGURATION.md)。
 
-## 1. 產品定位與設計目標
+## 程式架構
 
-### 1.1 核心價值
-在 Windows 任何可輸入文字的軟體中，透過單一全域快捷鍵開口說話，於 **0.3～0.5 秒**內完成**本機高準確率繁中辨識**與**本機純 GPU AI 智慧潤稿**，自動貼上至游標所在處，不打斷現有工作流程。
+```mermaid
+flowchart TD
+    HK["Win32 全域快捷鍵"] --> CTRL["PipelineController"]
+    CTRL --> HUD["系統匣、懸浮窗與設定視窗"]
+    CTRL --> MIC["麥克風與前置緩衝"]
+    MIC --> VAD["檢查長度、選用 Silero VAD"]
+    VAD --> STT["SenseVoice、faster-whisper 或音訊 API"]
+    STT --> TXT["OpenCC 轉換與常見幻覺過濾"]
+    TXT --> MODE{"工作模式"}
+    MODE -->|純轉錄| REP["套用詞典替換"]
+    MODE -->|一般潤稿| REF["辨識稿與情境指示"]
+    MODE -->|語音改寫| EDIT["選取文字與口述指令"]
+    REF -->|成功或退回辨識稿| REP
+    EDIT -->|成功| REP
+    EDIT -->|失敗| KEEP["保留原文，停止處理"]
+    REP --> INJ["剪貼簿貼上或 Unicode 輸入"]
+    INJ --> DB["依保留設定寫入 SQLite"]
+```
 
-### 1.2 實測基準環境
-- **作業系統**：Windows 11（支援開啟 Smart App Control）
-- **GPU**：NVIDIA GeForce RTX 5060 Laptop GPU（Blackwell 架構 `sm_120`，8 GB VRAM，CUDA 12.8+）
-- **Python 工具鏈**：Python 3.12 + `uv`
+[main.py](../src/voice_playback/main.py) 分派 CLI 指令與桌面啟動流程。桌面模式透過 Windows 具名互斥鎖判斷是否已有執行個體，偵測到時會嘗試用 `QLocalSocket` 通知原視窗。桌面捷徑會傳入 `--show-settings`，登入自動啟動使用另一份啟動腳本，預設只常駐系統匣。
 
-### 1.3 設計原則
-1. **隱私預設 100% 本機**：音訊僅留存於記憶體，語音辨識（STT）與 AI 潤稿（LLM）預設完全離線運行，亦保留切換雲端 API 的彈性。
-2. **單一入口一鍵啟用**：透過 `VoicePlayback.vbs` 搭配桌面捷徑無黑窗啟動，支援 `QLocalServer` 單一實例喚醒。
-3. **不搶焦點、不破壞剪貼簿**：懸浮狀態窗採用 `WS_EX_NOACTIVATE` 絕不搶焦點；文字貼上後於背景非同步還原原剪貼簿內容。
-4. **相容 Smart App Control**：以已簽署的 `uv` 與 `wscript.exe` 驅動，不編譯未簽署獨立 `.exe`。
+[PipelineController](../src/voice_playback/core/controller.py) 負責流程與狀態。Qt 主執行緒處理介面、狀態訊號與計時器。三個單一工作執行緒的工作佇列分別處理辨識與模型操作（`vp-worker`）、錄音預覽（`vp-preview`）、本機 LLM 伺服器啟動（`vp-bg`）。預覽工作會檢查錄音序號與狀態，避免上一段字幕出現在下一次錄音。
 
----
+## 狀態與失敗處理
 
-## 2. 使用者體驗與狀態機
+以下是主要狀態轉換。`loading` 表示本機模型尚未載入。載入和首次推論可能在同一次呼叫裡完成，畫面可直接進入潤稿或貼上。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Idle
-    Idle --> Recording : 觸發語音輸入或 Speak-to-Edit 快捷鍵
-    Recording --> Idle : 按下 Esc 取消、過短或麥克風無訊號
-    Recording --> Transcribing : 結束錄音（Toggle 再按或 Push-to-Talk 放開）
-    Transcribing --> Idle : 無有效語音或幻覺過濾後為空
-    Transcribing --> Refining : 已啟用 AI 潤稿或 Speak-to-Edit 模式
-    Transcribing --> Injecting : 純轉錄模式
-    Refining --> Injecting : 潤稿完成或超時／異常安全降級回原文
-    Injecting --> Idle : Win32 SendInput 自動貼上並背景還原剪貼簿
-    Transcribing --> Error : 推論例外
-    Injecting --> Error : UIPI 管理員權限受限（保留文字於剪貼簿）
-    Error --> Idle : 顯示明確提示並寫入歷史紀錄與日誌
+    [*] --> idle
+    idle --> paused : 暫停全域快捷鍵
+    paused --> idle : 恢復監聽
+    idle --> recording : 口述開始或已擷取選取文字
+    recording --> idle : 取消
+    recording --> transcribing : 結束錄音
+    transcribing --> idle : 無有效音訊、無文字或失敗
+    transcribing --> loading : 本機模型尚未載入
+    loading --> idle : 無文字或失敗
+    loading --> refining : 需潤稿或改寫
+    loading --> injecting : 純轉錄
+    transcribing --> refining : 需潤稿或改寫
+    transcribing --> injecting : 純轉錄
+    refining --> injecting : 成功或一般潤稿退回辨識稿
+    refining --> idle : 改寫失敗或結果為空
+    injecting --> idle : 完成或顯示貼上失敗提示
 ```
 
-### 2.1 快捷鍵與視覺回饋
-- **三種觸發模式**：`toggle`（預設，按一下開始、再按一下結束）、`push_to_talk`（按住說、放開結束）、`hybrid`（短按切換、長按按住說）；錄音中按 `Esc` 立即取消。
-- **第二組快捷鍵（Speak-to-Edit）**：預設 `ctrl+shift+space`，自動擷取目前反白選取的文字並依口述指令改寫覆蓋。
-- **無焦點懸浮膠囊（Overlay HUD）**：自動定位於滑鼠所在螢幕底部中央，顯示 30 FPS 音量波形、秒數、模式標籤與即時分段字幕預覽，完成後短暫顯示輸出預覽與毫秒耗時。
-- **系統匣與七頁式主視窗**：含頂部快速控制列與「一般與快捷鍵」「語音模型（STT）」「AI 潤稿」「App 情境規則」「個人詞典」「歷史紀錄」「使用統計」七個分頁。
+| 情況 | 使用者看到的結果 |
+| --- | --- |
+| 語音改寫時無法取得選取文字 | 不開始錄音，提示先選取文字。 |
+| 錄音太短、沒有有效語音或辨識結果為空 | 不貼上，這些提早結束的情況不新增歷史。 |
+| 一般口述潤稿逾時、連線失敗、輸出為空或過長 | 改用原始辨識稿，套用詞典後繼續貼上，並顯示警告。 |
+| 語音改寫失敗 | 保留選取原文，不把口述指令貼回去。即使一般潤稿關閉，改寫仍會嘗試使用設定的端點。 |
+| 目標視窗權限較高或直接輸入失敗 | 嘗試把結果放到剪貼簿，提示手動貼上。 |
+| 處理過程拋出未預期的例外 | 記錄日誌，依保留設定寫入錯誤紀錄，回到待機並顯示提示。 |
 
----
+`ok`、`copied_only` 和 `error` 是轉錄紀錄的處理結果。`error` 也用於通知，控制器沒有獨立的錯誤狀態。`ok` 表示注入層回報成功，不保證目標軟體已接受文字。
 
-## 3. 核心技術模組規格
+## 核心模組
 
-### 3.1 音訊擷取、預熱與熱插拔（`audio/`）
-- **取樣格式**：16,000 Hz、Mono、float32 PCM（`sounddevice` + `numpy`）。
-- **零等待預熱環形緩衝**：常駐開啟麥克風串流並保存 180 ms 前置音訊，按鍵 `<1 ms` 立即開錄不吃首字。
-- **斷線與熱插拔防呆**：偵測到 `0 callbacks`（麥克風休眠或拔除）時改用 `stream.abort()` 避免阻塞 10 秒，自動重整 PortAudio 後端並跳出明確警告；設定頁提供 0.6 秒「測試麥克風」功能。
-- **Silero VAD**：直接複用 `faster-whisper` 內建 Silero VAD ONNX（CPU 執行、零 VRAM），裁切頭尾靜音並略過誤觸。
+### 收音、快捷鍵與預覽
 
-### 3.2 語音辨識引擎抽象層（`stt/`）
-| 引擎 | 模型 | 裝置／VRAM | 5 秒音訊實測耗時 | 定位 |
-| :--- | :--- | :--- | :--- | :--- |
-| `sensevoice`（預設） | `SenseVoiceSmall INT8` (`sherpa-onnx`) | CPU (ONNX)／**0 VRAM** | **110 ms** | 極速、零顯存、搭純 GPU 4B 最順 |
-| `faster_whisper` | `turbo` (`large-v3-turbo`, `float16`, `beam=1`) | RTX 5060／~1.6 GB | **235 ms** | 高準度中英混講首選 |
-| `faster_whisper` | `breeze-asr-25`（CT2 `int8_float16`） | RTX 5060／~2.0 GB | ~350～550 ms（預估） | 聯發科台灣口音＋中英技術詞專攻 |
-| `faster_whisper` | `medium` / `large-v3` / `small` | GPU / CPU | 256～259 ms（`medium`/`large-v3` 實測） | 多模型自由切換 |
-| `openai_compatible` | OpenAI / Groq Whisper API | 雲端／0 VRAM | 視網路 | 省電備援 |
+- [快捷鍵監聽](../src/voice_playback/platform/win32/hotkey.py)使用 Win32 低階鍵盤掛鉤。兩組快捷鍵共用切換、按住說話或混合模式。混合模式預設以 350 毫秒區分長短按。錄音中按 `Esc` 可取消。
+- [錄音器](../src/voice_playback/audio/recorder.py)預設擷取 16 kHz、單聲道、float32，每次回呼約 30 毫秒。預熱時保留最近約 180 毫秒。若串流從未收到回呼，停止時會嘗試 `abort()`、關閉並重整 PortAudio。設定頁可進行約 0.6 秒的收音測試。
+- [Silero VAD](../src/voice_playback/audio/vad.py)使用 faster-whisper 附帶的 ONNX 模型排除靜音。控制器會先略過短於 `min_speech_ms` 的錄音。VAD 執行異常會記錄警告並退回原音訊。
+- [懸浮窗](../src/voice_playback/ui/overlay.py)依滑鼠所在螢幕定位，使用 Qt 無焦點設定和 Win32 `WS_EX_NOACTIVATE`，以約 33 毫秒間隔更新動畫。0.1.0 在本機引擎已載入時，每隔預設 1,100 毫秒嘗試辨識最後最多 10 秒的音訊。預覽只供參考，停止後會重新辨識。雲端 STT 不提供錄音中預覽。
 
-- 內建 Windows CUDA 12.9／cuDNN 9 DLL 目錄自動註冊（`cuda_dll.py`）、OpenCC 繁體校正（`s2tw`／`s2twp`）與靜音幻覺句過濾。
+### 語音辨識與詞典
 
-### 3.3 AI 潤稿與純 GPU 4B 伺服器管理（`llm/`）
-- **背景無黑窗自動啟停（`local_server.py`）**：獨立埠號 `18181`（不干擾使用者其他 `llama-server`），全層放進 RTX 5060 VRAM（`--n-gpu-layers 99 --flash-attn on`，不開 `--cpu-moe`），啟動後自動做 1-token KV 快取預熱，關閉軟體自動結束子進程釋放顯存。
-- **預設模型**：`Qwen3-4B-Instruct-2507 (Q4_K_M)`（~2.8 GB VRAM，RTX 5060 實測 Prompt Eval 1,548 tok/s、生成 83 tok/s、熱機潤稿 164～351 ms、Speak-to-Edit 163 ms）。
-- **防幻覺與降級護欄**：帶台灣實戰範例的 Few-Shot System Prompt、`<transcript>`／`<selected_text>` XML 標籤隔離、`enable_thinking: false`、`cache_prompt: true`、輸出長度暴增檢查與 0.6s 本機快速連線超時降級。
+| 引擎 | 實作 | 詞典的作用 |
+| --- | --- | --- |
+| [SenseVoiceSmall](../src/voice_playback/stt/sensevoice.py) | sherpa-onnx INT8，CPU 推論，移除語言與情緒標記 | 忽略 `initial_prompt`，可在潤稿與最終替換階段生效。 |
+| [faster-whisper](../src/voice_playback/stt/faster_whisper.py) | CTranslate2，CPU 或 CUDA。啟動時會嘗試註冊虛擬環境的 NVIDIA DLL 路徑 | 正式辨識時把常用詞放入 `initial_prompt`。 |
+| [OpenAI 相容音訊 API](../src/voice_playback/stt/openai_api.py) | 在記憶體轉為 16 位元 WAV，送到 `/audio/transcriptions` | 有提示時一併送出，可能包含詞典內容。 |
 
-### 3.4 App 情境感知、個人詞典與文字注入（`core/`, `platform/win32/`, `storage/`）
-- **App 情境規則**：依焦點視窗標題與進程名稱比對（標題優先，可區分瀏覽器分頁如 Gmail／Notion），自動套用對應潤稿強度、提示詞與貼上按鍵；內建「程式開發與終端機」「即時通訊聊天」「正式書信與文件」三組台灣預設。
-- **個人詞典**：同時注入 STT `initial_prompt`、LLM 詞典參考與最終確定性替換（支援中英文邊界保護與正則，提供 JSON 匯入匯出）。
-- **Win32 文字注入**：支援剪貼簿貼上（終端機自動 `Ctrl+Shift+V`）與 Unicode 逐字輸入；貼上後背景非同步還原原剪貼簿文字（0 ms 阻塞）；遇系統管理員權限視窗（UIPI）自動保留文字於剪貼簿並提醒使用者。
-- **SQLite 持久化與統計**：儲存轉錄歷史、詞典、情境規則與使用統計（累計字數、平均 STT／LLM 耗時、預估節省打字時間、常用軟體排行），支援零留存隱私模式（`history_retention_days = 0`）。
+各引擎會整理文字、依設定套用 OpenCC，並過濾已知的靜音幻覺及重複片語。這些規則可能略過與清單相同的真實口述。歷史中的「原始辨識」是經過上述處理的文字，還沒有經過 LLM 潤稿或最後一輪詞典替換。
 
----
+[詞典](../src/voice_playback/core/dictionary.py)依順序加入辨識提示，加入新詞時以 220 字為預算，另提供最多 80 筆啟用的詞條給 LLM。最終替換先套用較長的一般誤聽詞，再套用正規表示式。範例與匯入規則見[個人詞典](CONFIGURATION.md#個人詞典)。
 
-## 4. 測試與驗證清單
+### 潤稿、改寫與本機伺服器
 
-- 自動化單元測試（`pytest`，共 50 項）：涵蓋設定驗證、SQLite CRUD 與零留存、詞典替換、幻覺過濾、OpenCC、Silero VAD、雙快捷鍵與 `A`–`Z` 虛擬鍵碼、LLM 護欄與 Speak-to-Edit、App 情境比對、開機自啟動、預熱環形緩衝與死串流 `abort()` 保護。
-- 靜態檢查：`ruff check src tests` 零錯誤。
-- CLI 實機基準測試：`--check-gpu`、`--check-llm`、`--benchmark`、`--benchmark-ab`（交錯 A/B 實測）。
+- [情境規則](../src/voice_playback/core/profiles.py)只用於一般口述，先比對錄音開始時的視窗標題，再比對程式名稱。預設情境為程式開發與終端機、即時通訊聊天、正式書信與文件。命中後可調整潤稿強度、附加指示及貼上方式。
+- [文字模型用戶端](../src/voice_playback/llm/openai_compat.py)透過 `/chat/completions` 發送請求。[提示詞](../src/voice_playback/llm/prompts.py)用 XML 標籤區分逐字稿、選取內容與指令。輸出會清除思考標記和部分外層標籤。這些措施無法保證模型完全遵循指示。
+- 一般潤稿的連線逾時為本機 0.6 秒、雲端 4 秒，其他逾時預設 8 秒。若輸出長度超過「原長乘上 `max_length_ratio`」和「原長加 40 字」兩者中較大者，會退回辨識稿。改寫使用獨立提示詞，逾時設定至少 12 秒，不套用一般潤稿的長度限制。
+- [本機伺服器管理器](../src/voice_playback/llm/local_server.py)預設使用 `127.0.0.1:18181`。已啟用本機潤稿與自動啟動，且網址包含管理埠時，才會檢查 `/health`。若服務有回應就沿用，否則確認執行檔和 GGUF 存在後再啟動子程序。程式會嘗試用一個輸出 token 預熱新啟動的服務。
+- 0.1.0 啟動參數包含 `--ctx-size 2048`、`--n-gpu-layers 99`、`--flash-attn on` 和 `--parallel 1`。實際 GPU 使用量依伺服器版本、硬體與模型而異。系統匣的「立即釋放 GPU 顯存」會卸載兩個本機語音模型並停止自行啟動的 LLM 子程序。閒置卸載只處理語音模型。
+
+### 文字輸入與歷史
+
+[文字注入器](../src/voice_playback/platform/win32/injector.py)使用 `SendInput` 模擬貼上或 Unicode 輸入。預設一般程式用 `Ctrl+V`，列在終端機清單的程式用 `Ctrl+Shift+V`。程式會向當下取得焦點的視窗送鍵，等文字出現再切換視窗。還原功能在預設 220 毫秒後嘗試回填先前的純文字，不保證還原圖片、檔案或格式。語音改寫另用 `Ctrl+C` 擷取選取內容。
+
+[SQLite 儲存層](../src/voice_playback/storage/database.py)將歷史、詞典、情境規則分表保存在 `history.db`。保留天數大於 0 時，啟動會清理過期紀錄。設為 0 會停止新增，也略過清理。詳見[隱私與備份](PRIVACY.md)。
+
+統計排除 `error`，包含 `copied_only`。平均延遲僅採計大於零的對應耗時。節省時間以最終字數除以每分鐘 45 字，再減去錄音分鐘數，最低為零。清空歷史會影響統計。
+
+## 開發中的長錄音調整
+
+下表列出相對於 0.1.0 的開發中變更。舊設定檔已指定的值會沿用，缺少欄位才套用新預設。
+
+| 項目 | 0.1.0 | 開發中 |
+| --- | --- | --- |
+| 錄音預設／可設上限 | 180／600 秒 | 600／1,800 秒 |
+| 預覽間隔與取樣範圍 | 1,100 毫秒，最近 10 秒 | 1,600 毫秒，最近 5 秒。只複製尾段音訊。 |
+| 本機預覽引擎 | 使用目前的辨識引擎 | Whisper 模式優先用已載入的 SenseVoice 預覽，退回 Whisper 預覽時超過 15 秒暫停字幕，錄音仍繼續。 |
+| 語音分段 | 控制器將音訊一次送交辨識 | 開啟 VAD 時依語音片段分組，每組最多 25 秒，單段過長時切開。關閉 VAD 時不做這層分段。 |
+| 一般口述潤稿 | 一次請求 | 超過 380 字才分段，每段最多 320 字，依長度調整逾時。個別段落失敗時該段退回辨識稿，再以換行合併結果。 |
+| 程式自動啟動的 4B 上下文長度 | 2,048 tokens | 4,096 tokens |
+
+啟用分段時，雲端 STT 或 LLM 可能收到多次請求。預覽不會取代最後的辨識。錄音上限也不代表外部服務能接受同樣長度或大小的輸入。
+
+## 測速方法
+
+### 如何讀取數字
+
+舊版在 Windows 11、NVIDIA RTX 5060 Laptop 8 GB 的分項紀錄如下。這些數字只供比較，實際時間會受模型、硬體、文字長度和預熱狀態影響。
+
+| 項目 | 既有紀錄 | 條件 |
+| --- | --- | --- |
+| SenseVoiceSmall INT8 | 載入 1.02 秒，推論約 110 毫秒 | CPU，5 秒測試音訊 |
+| faster-whisper turbo | 載入 2.08 秒，推論約 235 毫秒 | CUDA、float16、beam 1，約 1.6 GB 顯存 |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 熱機潤稿 164～351 毫秒，改寫範例 163 毫秒 | GPU，約 2.8 GB 顯存 |
+
+懸浮窗的耗時是 STT 和 LLM 回報值的總和。把上表的 110 毫秒和 164～351 毫秒相加，約為 0.27～0.46 秒。這個加總未涵蓋停止收音、工作排隊、VAD、模型載入、送鍵到文字出現等完整流程，也不包含非同步剪貼簿還原。
+
+### 重跑分項測試
+
+在專案目錄執行。`--benchmark-ab` 需要 CUDA、SenseVoice、Whisper turbo，以及可用的本機 4B 執行檔與 GGUF。缺少語音模型時可能會下載。執行前請確認測試埠 `18199` 未被其他服務使用，以免測到既有端點。
+
+```powershell
+uv run voice-playback --check-gpu
+uv run voice-playback --benchmark sensevoice
+uv run voice-playback --benchmark turbo --compute-type float16 --local-only
+uv run voice-playback --benchmark-ab
+```
+
+- [單模型測速](../src/voice_playback/stt/model_manager.py)分開記錄載入、第一次和第二次推論。Whisper 的 `--local-only` 需要已快取的模型。
+- [交錯 A/B 測速](../src/voice_playback/main.py)先各預熱一次，預設做三輪 AB、BA、AB。兩種測速都以 5 秒、16 kHz、440 Hz 的正弦波當輸入，無法用來評估真實語音準確率。
+- A/B 指令卸載辨識模型後，另測三句固定文字和一次選取文字改寫。熱機平均只取後兩次潤稿。確認 `degraded` 和實際輸出，避免把快速失敗當成推論加速。
+
+### 量測完整貼上時間
+
+建議固定 Windows 版本、硬體、模型、設定、目標編輯器與一組不含個資的真實口述樣本。以「觸發結束錄音」為起點、「目標編輯器顯示完整文字」為終點，透過同步錄影或額外計時工具記錄。若要測「最後一個語音結束」起算的時間，須同步錄音定位語音終點，兩種結果分開報告。
+
+區分冷啟動和熱機，交錯測試 A/B 方案，保留每輪結果、樣本長度、輪次、失敗與退回原文的次數，再彙整中位數和範圍。現有 CLI 未自動量測這項時間。開發環境與實機驗收項目見[開發指南](../CONTRIBUTING.md)。
